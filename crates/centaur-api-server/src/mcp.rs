@@ -1183,10 +1183,10 @@ mod mcp_tests {
                 "centaur_catalog_search",
                 "centaur_catalog_load",
                 "centaur_execute",
-                "centaur_session_send",
-                "centaur_session_read",
-                "centaur_session_interrupt",
-                "centaur_session_list",
+                "session_send",
+                "session_read",
+                "session_interrupt",
+                "session_list",
                 "centaur_whoami",
             ]
         );
@@ -1197,7 +1197,7 @@ mod mcp_tests {
         for expected in [
             "centaur_execute",
             "await tools.<connector>.<function>(args)",
-            "`centaur_session_send`",
+            "`session_send`",
         ] {
             assert!(instructions.contains(expected), "missing {expected}");
         }
@@ -1347,7 +1347,7 @@ mod mcp_tests {
                 jsonrpc: Some("2.0".to_owned()),
                 id: Some(json!(1)),
                 method: "tools/call".to_owned(),
-                params: json!({"name": "centaur_session_send", "arguments": {}}),
+                params: json!({"name": "session_send", "arguments": {}}),
             }),
         )
         .now_or_never()
