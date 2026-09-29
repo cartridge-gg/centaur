@@ -38,3 +38,6 @@ uuid = { version = "1.19", features = ["v4"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
