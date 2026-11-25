@@ -999,6 +999,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
  "rand 0.10.4",
