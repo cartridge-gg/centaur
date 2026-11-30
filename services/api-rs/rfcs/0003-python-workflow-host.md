@@ -219,6 +219,23 @@ or:
 {"type":"ctx.response","request_id":"1","ok":false,"error":"..."}
 ```
 
+`request_id` only pairs a response with its request. It restarts at 1 on every
+pass of a task, and a replay does not repeat the requests of a checkpointed
+step, so the same number can belong to different calls on different passes.
+The requests that api-rs keys (`ctx.agent_turn`, `ctx.run_agents`, and
+`ctx.post_to_slack`) therefore carry a `call_key` that names the call:
+
+```json
+{"type":"ctx.agent_turn","request_id":"5","call_key":"step:load_state:1","args":{}}
+{"type":"ctx.post_to_slack","request_id":"9","call_key":"task:2","channel":"C123","text":"hello","args":{}}
+```
+
+`step:<checkpoint>:<n>` is the nth keyed call in the body of the step with that
+checkpoint name. `task:<n>` is the nth keyed call outside any step. The host
+omits `call_key` only for a call outside any step that is made before the
+handler starts its first step: no request can have been skipped by then, so the
+request number is the same on every pass, and api-rs keys the call by it.
+
 ## WorkflowContext Compatibility
 
 The Python host provides a compatibility context:
@@ -272,8 +289,9 @@ Rules:
 
 - honor explicit `thread_key`
 - otherwise derive `wf:<task_id>:agent:<step-or-message>`
-- honor explicit `message_id`
-- otherwise derive a deterministic message id from task id and call site
+- honor explicit `message_id` and `idempotency_key`
+- otherwise derive both from the task id and the request's `call_key`, or from
+  its `request_id` when the host sends no `call_key`
 - pass through `metadata`, `delivery`, `harness`, `persona`, and prompt override
 - wait for terminal session result and return the same result shape existing
   workflows expect
@@ -297,7 +315,8 @@ Python API, but the target design is api-rs-owned tool routing.
 
 `ctx.post_to_slack` should be implemented through the Slack tool or a small
 api-rs Slack helper. Slack side effects must include deterministic
-`client_msg_id`, derived from `(task_id, step_name/call_index)`, unless the
+`client_msg_id`, derived from the task id and the request's `call_key` (the
+step's checkpoint name and the call's position in the step), unless the
 workflow supplies one.
 
 ## Webhooks

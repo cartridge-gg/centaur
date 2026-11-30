@@ -26,6 +26,7 @@ use cron::Schedule;
 use futures_util::{StreamExt, TryStreamExt, pin_mut, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -55,6 +56,10 @@ const DEFAULT_AGENT_BATCH_CONCURRENCY: usize = 4;
 const MAX_AGENT_BATCH_CONCURRENCY: usize = 16;
 const MAX_AGENT_BATCH_SIZE: usize = 32;
 const MAX_AGENT_BATCH_NAME_BYTES: usize = 128;
+/// Longest host call key that ids carry as written. A longer one is carried
+/// as its digest, which keeps a long step name from making an id too large to
+/// index.
+const MAX_PYTHON_CALL_KEY_BYTES: usize = 128;
 const WORKFLOW_HOST_CLAIM_EXTENSION: Duration = Duration::from_secs(5 * 60);
 const WORKFLOW_HOST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const WORKFLOW_HOST_ERROR_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
@@ -3179,23 +3184,17 @@ async fn handle_python_context_request(
         },
         Some("ctx.agent_turn") => {
             let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
-            match run_python_agent_turn(
-                session_runtime.clone(),
-                ctx,
-                input,
-                args,
-                &request_id,
-                None,
-            )
-            .await
+            let call = PythonCallId::from_request(message, &request_id);
+            match run_python_agent_turn(session_runtime.clone(), ctx, input, args, &call, None)
+                .await
             {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
             }
         }
         Some("ctx.run_agents") => {
-            match run_python_agent_batch(session_runtime.clone(), ctx, input, message, &request_id)
-                .await
+            let call = PythonCallId::from_request(message, &request_id);
+            match run_python_agent_batch(session_runtime.clone(), ctx, input, message, &call).await
             {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
@@ -3221,7 +3220,8 @@ async fn handle_python_context_request(
             .await
         }
         Some("ctx.post_to_slack") => {
-            match post_python_slack_message(message, ctx, &request_id).await {
+            let call = PythonCallId::from_request(message, &request_id);
+            match post_python_slack_message(message, ctx, &call).await {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
             }
@@ -3413,12 +3413,104 @@ fn parse_python_wake_at(message: &Value) -> Result<DateTime<Utc>, String> {
         .map_err(|error| format!("ctx.sleep_until invalid wake_at: {error}"))
 }
 
+/// Identifies the context call that asked for a keyed effect: an agent turn,
+/// an agent batch, or a Slack post.
+///
+/// The effect's ids derive from `key`, so `key` must be the same when a replay
+/// makes the call again and different for every other call of the task. The
+/// host's request number is neither. It restarts at 1 on every pass of a task,
+/// and a replay does not repeat the requests of a checkpointed step, so after
+/// a durable sleep a new call can get the number an earlier call had. The
+/// session runtime would then answer a new turn with the earlier turn's
+/// execution, and no turn would run.
+///
+/// The host therefore names these calls with a `call_key`: the checkpoint of
+/// the enclosing step, or the task for a call outside any step, and the call's
+/// position there. It leaves a call unnamed only where the request number is
+/// itself stable, which is until the handler starts its first step. A host
+/// that predates `call_key` names no call. An unnamed call is keyed by its
+/// request number, as every call was before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PythonCallId {
+    /// The host's request number for the call, kept for metadata.
+    request_id: String,
+    key: String,
+    /// Whether the host named the call.
+    named: bool,
+}
+
+impl PythonCallId {
+    fn from_request(message: &Value, request_id: &str) -> Self {
+        let call_key = message
+            .get("call_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|call_key| !call_key.is_empty());
+        let (key, named) = match call_key {
+            Some(call_key) if call_key.len() <= MAX_PYTHON_CALL_KEY_BYTES => {
+                (call_key.to_owned(), true)
+            }
+            Some(call_key) => (format!("sha256:{}", sha256_hex(call_key)), true),
+            None => (request_id.to_owned(), false),
+        };
+        Self {
+            request_id: request_id.to_owned(),
+            key,
+            named,
+        }
+    }
+
+    /// The id of the agent at `index` of a batch call.
+    fn batch_item(&self, index: usize) -> Self {
+        Self {
+            request_id: format!("{}:{index}", self.request_id),
+            key: format!("{}:{index}", self.key),
+            named: self.named,
+        }
+    }
+
+    /// The call's part of a workflow-owned thread key. A host call key holds a
+    /// step name, which is free text, so it goes in as a digest.
+    fn thread_key_segment(&self) -> String {
+        if self.named {
+            sha256_hex(&self.key)[..16].to_owned()
+        } else {
+            self.key.clone()
+        }
+    }
+}
+
+fn sha256_hex(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The message id and the execution idempotency key of a workflow agent turn:
+/// the caller's own where the turn carries them, else derived from the call.
+fn agent_turn_ids(args: &Value, task_id: &str, call: &PythonCallId) -> (String, String) {
+    let client_message_id = args
+        .get("message_id")
+        .or_else(|| args.get("client_message_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("absurd-workflow:{task_id}:{}:user", call.key));
+    let execution_idempotency_key = args
+        .get("idempotency_key")
+        .or_else(|| args.get("execution_idempotency_key"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("absurd-workflow-agent-turn:{client_message_id}"));
+    (client_message_id, execution_idempotency_key)
+}
+
 async fn run_python_agent_turn(
     session_runtime: SessionRuntime,
     ctx: &TaskContext,
     input: &WorkflowTaskInput,
     args: Value,
-    request_id: &str,
+    call: &PythonCallId,
     default_thread_key: Option<String>,
 ) -> Result<Value, WorkflowRuntimeError> {
     let text = args
@@ -3465,12 +3557,7 @@ async fn run_python_agent_turn(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let principal_foreign_id = parse_agent_principal(&args)?;
-    let client_message_id = args
-        .get("message_id")
-        .or_else(|| args.get("client_message_id"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("absurd-workflow:{}:{request_id}:user", ctx.task_id()));
+    let (client_message_id, execution_idempotency_key) = agent_turn_ids(&args, ctx.task_id(), call);
     let mut session_metadata = agent_metadata(&args, ctx, input, "session");
     if let Some(persona) = args.get("persona").and_then(Value::as_str) {
         object_insert(&mut session_metadata, "persona", json!(persona));
@@ -3482,8 +3569,15 @@ async fn run_python_agent_turn(
     object_insert(
         &mut message_metadata,
         "workflow_agent_request_id",
-        json!(request_id),
+        json!(call.request_id),
     );
+    if call.named {
+        object_insert(
+            &mut message_metadata,
+            "workflow_agent_call_key",
+            json!(call.key),
+        );
+    }
     let mut execution_metadata = agent_metadata(&args, ctx, input, "execution");
     if let Some(delivery) = args.get("delivery") {
         object_insert(&mut execution_metadata, "delivery", delivery.clone());
@@ -3506,12 +3600,6 @@ async fn run_python_agent_turn(
         .get("max_duration_ms")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_AGENT_MAX_DURATION_MS);
-    let execution_idempotency_key = args
-        .get("idempotency_key")
-        .or_else(|| args.get("execution_idempotency_key"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("absurd-workflow-agent-turn:{client_message_id}"));
     // Optional per-turn harness knobs, mirroring the slackbot's `--model` /
     // `--bedrock` / `-rsn` flags. `reasoning` accepts `reasoning_effort` and
     // `effort` aliases so Python callers can use whichever reads best.
@@ -3690,31 +3778,41 @@ where
         .collect()
 }
 
+/// The workflow-owned thread of one agent of a batch call. `task_id` is the
+/// task id without its dashes.
+fn agent_batch_thread_key(
+    task_id: &str,
+    call: &PythonCallId,
+    agent: &PythonAgentBatchItem,
+) -> String {
+    format!(
+        "wf:{task_id}:agent-batch:{}:{}:{}",
+        call.thread_key_segment(),
+        agent.index,
+        slugify(&agent.name),
+    )
+}
+
 async fn run_python_agent_batch(
     session_runtime: SessionRuntime,
     ctx: &TaskContext,
     input: &WorkflowTaskInput,
     message: &Value,
-    request_id: &str,
+    call: &PythonCallId,
 ) -> Result<Value, WorkflowRuntimeError> {
-    let (agents, max_concurrency) = parse_python_agent_batch(message, request_id)?;
+    let (agents, max_concurrency) = parse_python_agent_batch(message, &call.request_id)?;
     let task_id = ctx.task_id().replace('-', "");
-    let batch_request_id = request_id.to_owned();
     let outcomes = run_bounded_ordered(agents, max_concurrency, |agent| {
         let session_runtime = session_runtime.clone();
-        let agent_slug = slugify(&agent.name);
-        let default_thread_key = format!(
-            "wf:{task_id}:agent-batch:{batch_request_id}:{}:{agent_slug}",
-            agent.index,
-        );
-        let agent_request_id = format!("{batch_request_id}:{}", agent.index);
+        let default_thread_key = agent_batch_thread_key(&task_id, call, &agent);
+        let agent_call = call.batch_item(agent.index);
         async move {
             let result = run_python_agent_turn(
                 session_runtime,
                 ctx,
                 input,
                 agent.args.clone(),
-                &agent_request_id,
+                &agent_call,
                 Some(default_thread_key),
             )
             .await;
@@ -3982,7 +4080,7 @@ async fn post_tool_result_to_slack(
 async fn post_python_slack_message(
     message: &Value,
     ctx: &TaskContext,
-    request_id: &str,
+    call: &PythonCallId,
 ) -> Result<Value, WorkflowRuntimeError> {
     let channel = message
         .get("channel")
@@ -3994,11 +4092,7 @@ async fn post_python_slack_message(
         WorkflowRuntimeError::BadRequest("ctx.post_to_slack requires text".to_owned())
     })?;
     let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
-    let client_msg_id = args
-        .get("client_msg_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{}:slack:{request_id}", ctx.task_id()));
+    let client_msg_id = python_slack_client_msg_id(&args, ctx.task_id(), call);
 
     let mut payload = python_slack_message_payload(channel, text, &client_msg_id, &args);
     let secret = env::var("CENTAUR_JWT_SIGNING_SECRET").unwrap_or_default();
@@ -4006,6 +4100,15 @@ async fn post_python_slack_message(
     let response = send_slack_request("chat.postMessage", payload).await?;
     serde_json::to_value(slack_post_result_from_response(channel, response))
         .map_err(WorkflowRuntimeError::from)
+}
+
+/// The `client_msg_id` of a workflow Slack post: the caller's own where the
+/// post carries one, else derived from the call.
+fn python_slack_client_msg_id(args: &Value, task_id: &str, call: &PythonCallId) -> String {
+    args.get("client_msg_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{task_id}:slack:{}", call.key))
 }
 
 fn python_slack_message_payload(
@@ -5042,6 +5145,190 @@ mod tests {
         });
         let error = parse_python_agent_batch(&too_many, "1").unwrap_err();
         assert!(error.to_string().contains("supports at most"));
+    }
+
+    /// The call id of a host request with this request number and call key.
+    fn python_call(request_id: &str, call_key: Option<&str>) -> PythonCallId {
+        let mut message = json!({"type": "ctx.agent_turn", "request_id": request_id});
+        if let Some(call_key) = call_key {
+            message["call_key"] = json!(call_key);
+        }
+        PythonCallId::from_request(&message, request_id)
+    }
+
+    #[test]
+    fn a_call_is_keyed_by_the_host_call_key_and_else_by_its_request_number() {
+        let named = python_call("5", Some("step:mailbox:1"));
+        assert_eq!(named.key, "step:mailbox:1");
+        assert_eq!(named.request_id, "5");
+        assert!(named.named);
+
+        // A call before the handler's first step, or from a host that predates
+        // `call_key`.
+        let unnamed = python_call("5", None);
+        assert_eq!(unnamed.key, "5");
+        assert!(!unnamed.named);
+
+        for unusable in [json!(""), json!("  "), json!(7), Value::Null] {
+            let message = json!({"request_id": "5", "call_key": unusable});
+            assert_eq!(PythonCallId::from_request(&message, "5"), unnamed);
+        }
+    }
+
+    #[test]
+    fn a_long_call_key_is_carried_as_its_digest() {
+        let long_step = format!("step:{}:1", "x".repeat(MAX_PYTHON_CALL_KEY_BYTES));
+        let other_long_step = format!("step:{}:2", "x".repeat(MAX_PYTHON_CALL_KEY_BYTES));
+
+        let call = python_call("5", Some(&long_step));
+
+        assert!(call.named);
+        assert_eq!(call.key.len(), "sha256:".len() + 64);
+        assert_eq!(call, python_call("5", Some(&long_step)));
+        assert_ne!(call.key, python_call("5", Some(&other_long_step)).key);
+    }
+
+    #[test]
+    fn a_turn_after_a_replay_does_not_get_an_earlier_turns_ids() {
+        let turn_ids = |request_id: &str, call_key: Option<&str>| {
+            agent_turn_ids(&json!({}), "task-1", &python_call(request_id, call_key))
+        };
+        // A handler runs steps "first" and "second" with one turn each, sleeps,
+        // and runs step "third" with a turn. The first pass asks for the first
+        // two turns in requests 2 and 5. The replay skips both steps, so the
+        // third turn is its request 5.
+        let first = turn_ids("2", Some("step:first:1"));
+        let second = turn_ids("5", Some("step:second:1"));
+        let third = turn_ids("5", Some("step:third:1"));
+
+        assert_ne!(third, second);
+        assert_ne!(third, first);
+        assert_eq!(
+            third,
+            (
+                "absurd-workflow:task-1:step:third:1:user".to_owned(),
+                "absurd-workflow-agent-turn:absurd-workflow:task-1:step:third:1:user".to_owned(),
+            )
+        );
+
+        // A step that runs again asks for the same turn, whatever the request
+        // number is on that pass.
+        assert_eq!(turn_ids("3", Some("step:second:1")), second);
+
+        // An unnamed call keeps the ids it had before hosts named calls.
+        assert_eq!(
+            turn_ids("5", None),
+            (
+                "absurd-workflow:task-1:5:user".to_owned(),
+                "absurd-workflow-agent-turn:absurd-workflow:task-1:5:user".to_owned(),
+            )
+        );
+    }
+
+    #[test]
+    fn a_turn_keeps_the_message_id_and_idempotency_key_its_caller_set() {
+        for call in [
+            python_call("5", Some("step:mailbox:1")),
+            python_call("5", None),
+        ] {
+            assert_eq!(
+                agent_turn_ids(
+                    &json!({"message_id": "msg-1", "idempotency_key": "turn-1"}),
+                    "task-1",
+                    &call,
+                ),
+                ("msg-1".to_owned(), "turn-1".to_owned())
+            );
+            assert_eq!(
+                agent_turn_ids(
+                    &json!({
+                        "client_message_id": "msg-2",
+                        "execution_idempotency_key": "turn-2",
+                    }),
+                    "task-1",
+                    &call,
+                ),
+                ("msg-2".to_owned(), "turn-2".to_owned())
+            );
+            // A message id alone also keys the execution.
+            assert_eq!(
+                agent_turn_ids(&json!({"message_id": "msg-3"}), "task-1", &call),
+                (
+                    "msg-3".to_owned(),
+                    "absurd-workflow-agent-turn:msg-3".to_owned()
+                )
+            );
+        }
+
+        // An idempotency key alone leaves the message id to the call.
+        assert_eq!(
+            agent_turn_ids(
+                &json!({"idempotency_key": "turn-4"}),
+                "task-1",
+                &python_call("5", Some("step:mailbox:1")),
+            ),
+            (
+                "absurd-workflow:task-1:step:mailbox:1:user".to_owned(),
+                "turn-4".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn agent_batch_threads_and_ids_follow_the_call() {
+        let agent = PythonAgentBatchItem {
+            index: 1,
+            name: "Security Review".to_owned(),
+            args: json!({}),
+        };
+        let thread_key = |call: &PythonCallId| agent_batch_thread_key("task1", call, &agent);
+
+        // The same batch call on two passes: one thread, one set of ids.
+        let first_pass = python_call("5", Some("step:review pr #42:1"));
+        let replay = python_call("3", Some("step:review pr #42:1"));
+        assert_eq!(thread_key(&first_pass), thread_key(&replay));
+        assert_eq!(first_pass.batch_item(1).key, replay.batch_item(1).key);
+        assert_eq!(first_pass.batch_item(1).key, "step:review pr #42:1:1");
+        assert_eq!(first_pass.batch_item(1).request_id, "5:1");
+
+        // Another batch call that a replay sends as the same request number.
+        let later_call = python_call("5", Some("step:review pr #43:1"));
+        assert_ne!(thread_key(&later_call), thread_key(&first_pass));
+        assert_ne!(later_call.batch_item(1).key, first_pass.batch_item(1).key);
+
+        // The step name is free text, so the thread key carries its digest.
+        let named_thread = thread_key(&first_pass);
+        let digest = sha256_hex("step:review pr #42:1");
+        assert_eq!(
+            named_thread,
+            format!("wf:task1:agent-batch:{}:1:security-review", &digest[..16])
+        );
+        ThreadKey::parse(named_thread).unwrap();
+
+        // An unnamed call keeps the thread it had before hosts named calls.
+        assert_eq!(
+            thread_key(&python_call("5", None)),
+            "wf:task1:agent-batch:5:1:security-review"
+        );
+        assert_eq!(python_call("5", None).batch_item(1).key, "5:1");
+    }
+
+    #[test]
+    fn a_slack_post_is_keyed_by_the_call_unless_its_caller_set_an_id() {
+        let named = python_call("5", Some("step:notify:1"));
+
+        assert_eq!(
+            python_slack_client_msg_id(&json!({}), "task-1", &named),
+            "task-1:slack:step:notify:1"
+        );
+        assert_eq!(
+            python_slack_client_msg_id(&json!({}), "task-1", &python_call("5", None)),
+            "task-1:slack:5"
+        );
+        assert_eq!(
+            python_slack_client_msg_id(&json!({"client_msg_id": "client-1"}), "task-1", &named),
+            "client-1"
+        );
     }
 
     #[tokio::test]

@@ -98,6 +98,64 @@ class RequestRpc(FakeRpc):
         raise AssertionError(f"unexpected request {payload}")
 
 
+class PassEnded(Exception):
+    """api-rs ended the pass: the task suspended, or its worker died."""
+
+
+class ReplayedTask:
+    """The api-rs side of one workflow task, across the passes that run it.
+
+    api-rs starts a new host for every pass of a task: the first run, and each
+    replay after a durable sleep or a failed attempt. Checkpoints, the sleeps
+    that elapsed and the agent turns that ran outlive a pass, as they do in
+    Postgres. A turn is keyed the way ``run_python_agent_turn`` keys one: by
+    its own ``message_id`` / ``idempotency_key`` when it carries them, else by
+    the task and the call, which is the host's ``call_key`` or, when the host
+    sends none, the request number. A turn whose key its thread has seen is
+    answered with the stored result and does not run.
+    """
+
+    def __init__(self, task_id: str = "task-456") -> None:
+        self.task_id = task_id
+        self.checkpoints: dict[str, object] = {}
+        self.elapsed_sleeps: set[str] = set()
+        self.turns: dict[tuple[str, str], dict] = {}
+        self.prompts_run: list[str] = []
+        # The worker dies before it writes this checkpoint, once.
+        self.dies_before_checkpoint: str | None = None
+
+    def answer(self, request: dict) -> object:
+        kind = request["type"]
+        if kind == "ctx.step.get":
+            name = request["step"]
+            if name in self.checkpoints:
+                return {"done": True, "checkpoint_name": name, "value": self.checkpoints[name]}
+            return {"done": False, "checkpoint_name": name}
+        if kind == "ctx.step.put":
+            name = request["checkpoint_name"]
+            if name == self.dies_before_checkpoint:
+                self.dies_before_checkpoint = None
+                raise PassEnded
+            self.checkpoints[name] = request["value"]
+            return request["value"]
+        if kind == "ctx.sleep":
+            if request["step"] not in self.elapsed_sleeps:
+                self.elapsed_sleeps.add(request["step"])
+                raise PassEnded
+            return {"slept": True}
+        if kind == "ctx.agent_turn":
+            args = request["args"]
+            call = request.get("call_key") or request["request_id"]
+            message_id = args.get("message_id") or f"absurd-workflow:{self.task_id}:{call}:user"
+            idempotency_key = args.get("idempotency_key") or f"absurd-workflow-agent-turn:{message_id}"
+            turn = (args["thread_key"], idempotency_key)
+            if turn not in self.turns:
+                self.prompts_run.append(args["text"])
+                self.turns[turn] = {"result_text": f"answer to {args['text']}"}
+            return self.turns[turn]
+        raise AssertionError(f"unexpected request {request}")
+
+
 class WorkflowHostTests(unittest.TestCase):
     @contextlib.contextmanager
     def workflow_host(
@@ -383,6 +441,107 @@ class WorkflowHostTests(unittest.TestCase):
         self.assertEqual(
             [item["name"] for item in result["results"]],
             ["correctness", "security"],
+        )
+
+    def test_calls_in_a_step_are_named_by_its_checkpoint_and_their_position(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        async def body():
+            await ctx.agent_turn("draft")
+            await ctx.run_agents([{"name": "reviewer", "text": "review"}])
+            await ctx.post_to_slack("C123", "done")
+
+        asyncio.run(ctx.step("work", body))
+
+        self.assertEqual(
+            [(request["type"], request.get("call_key")) for request in rpc.requests],
+            [
+                ("ctx.step.get", None),
+                ("ctx.agent_turn", "step:checkpoint-1:1"),
+                ("ctx.run_agents", "step:checkpoint-1:2"),
+                ("ctx.post_to_slack", "step:checkpoint-1:3"),
+                ("ctx.step.put", None),
+            ],
+        )
+
+    def test_calls_outside_a_step_are_named_once_a_step_has_started(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        async def handler():
+            await ctx.agent_turn("before any step")
+            await ctx.step("work", lambda: ctx.agent_turn("in the step"))
+            await ctx.agent_turn("after the step")
+            await ctx.post_to_slack("C123", "done")
+
+        asyncio.run(handler())
+
+        self.assertEqual(
+            [
+                (request["args"].get("text"), request.get("call_key"))
+                for request in rpc.requests
+                if request["type"] in ("ctx.agent_turn", "ctx.post_to_slack")
+            ],
+            [
+                # No request can have been skipped yet, so the request number
+                # is stable and api-rs keys the call by it.
+                ("before any step", None),
+                ("in the step", "step:checkpoint-1:1"),
+                # The second and third calls outside any step.
+                ("after the step", "task:2"),
+                (None, "task:3"),
+            ],
+        )
+
+    def test_a_nested_step_names_its_own_calls(self) -> None:
+        host = load_workflow_host()
+
+        class NamedCheckpointRpc(RequestRpc):
+            async def request(self, payload):
+                if payload["type"] == "ctx.step.get":
+                    self.requests.append(payload)
+                    return {"done": False, "checkpoint_name": payload["step"]}
+                return await super().request(payload)
+
+        rpc = NamedCheckpointRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        async def outer():
+            await ctx.agent_turn("outer, before")
+            await ctx.step("inner", lambda: ctx.agent_turn("inner"))
+            await ctx.agent_turn("outer, after")
+
+        asyncio.run(ctx.step("outer", outer))
+
+        self.assertEqual(
+            [
+                (request["args"]["text"], request["call_key"])
+                for request in rpc.requests
+                if request["type"] == "ctx.agent_turn"
+            ],
+            [
+                ("outer, before", "step:outer:1"),
+                ("inner", "step:inner:1"),
+                ("outer, after", "step:outer:2"),
+            ],
         )
 
     def test_run_agents_rejects_non_mapping_items_before_rpc(self) -> None:
@@ -1261,6 +1420,114 @@ async def handler(inp, ctx):
             self.assertEqual(proc.returncode, 0)
             assert proc.stderr is not None
             self.assertEqual(proc.stderr.read(), "")
+
+    def run_pass(self, source: str, task: ReplayedTask) -> dict | None:
+        """Run one pass of ``task`` in a new host.
+
+        Returns the host's final message, or None when api-rs ended the pass.
+        """
+        with self.workflow_host(source) as proc:
+            self.send_host_message(
+                proc,
+                {
+                    "type": "workflow.start",
+                    "run_id": "run-123",
+                    "task_id": task.task_id,
+                    "workflow_name": "replayed",
+                    "input": {},
+                },
+            )
+            while True:
+                message = self.read_host_message(proc)
+                if not message["type"].startswith("ctx."):
+                    return message
+                try:
+                    value = task.answer(message)
+                except PassEnded:
+                    return None
+                self.send_host_message(
+                    proc,
+                    {
+                        "type": "ctx.response",
+                        "request_id": message["request_id"],
+                        "ok": True,
+                        "value": value,
+                    },
+                )
+
+    REPLAYED_WORKFLOW = '''
+WORKFLOW_NAME = "replayed"
+
+async def ask(ctx, prompt):
+    turn = await ctx.agent_turn(prompt, thread_key="wf:replayed:thread")
+    return turn["result_text"]
+'''
+
+    def test_agent_turn_after_a_durable_sleep_runs_and_returns_its_own_result(self) -> None:
+        source = self.REPLAYED_WORKFLOW + '''
+async def handler(inp, ctx):
+    first = await ctx.step("first", lambda: ask(ctx, "first"))
+    second = await ctx.step("second", lambda: ask(ctx, "second"))
+    await ctx.sleep("wait", 120)
+    third = await ctx.step("third", lambda: ask(ctx, "third"))
+    return [first, second, third]
+'''
+        task = ReplayedTask()
+
+        self.assertIsNone(self.run_pass(source, task), "the first pass suspends at the sleep")
+        self.assertEqual(task.prompts_run, ["first", "second"])
+
+        replay = self.run_pass(source, task)
+        assert replay is not None
+        self.assertEqual(replay["type"], "workflow.result", replay)
+        self.assertEqual(
+            replay["result"],
+            ["answer to first", "answer to second", "answer to third"],
+        )
+        self.assertEqual(task.prompts_run, ["first", "second", "third"])
+
+    def test_agent_turn_of_a_step_that_runs_again_does_not_run_twice(self) -> None:
+        source = self.REPLAYED_WORKFLOW + '''
+async def handler(inp, ctx):
+    first = await ctx.step("first", lambda: ask(ctx, "first"))
+    second = await ctx.step("second", lambda: ask(ctx, "second"))
+    return [first, second]
+'''
+        task = ReplayedTask()
+        task.dies_before_checkpoint = "second"
+
+        self.assertIsNone(self.run_pass(source, task), "the worker dies after the second turn")
+        self.assertEqual(task.prompts_run, ["first", "second"])
+
+        retry = self.run_pass(source, task)
+        assert retry is not None
+        self.assertEqual(retry["type"], "workflow.result", retry)
+        self.assertEqual(retry["result"], ["answer to first", "answer to second"])
+        self.assertEqual(task.prompts_run, ["first", "second"])
+
+    def test_agent_turns_outside_a_step_keep_their_results_across_a_replay(self) -> None:
+        source = self.REPLAYED_WORKFLOW + '''
+async def handler(inp, ctx):
+    opening = await ask(ctx, "opening")
+    first = await ctx.step("first", lambda: ask(ctx, "first"))
+    middle = await ask(ctx, "middle")
+    await ctx.sleep("wait", 120)
+    closing = await ask(ctx, "closing")
+    return [opening, first, middle, closing]
+'''
+        task = ReplayedTask()
+
+        self.assertIsNone(self.run_pass(source, task), "the first pass suspends at the sleep")
+        self.assertEqual(task.prompts_run, ["opening", "first", "middle"])
+
+        replay = self.run_pass(source, task)
+        assert replay is not None
+        self.assertEqual(replay["type"], "workflow.result", replay)
+        self.assertEqual(
+            replay["result"],
+            ["answer to opening", "answer to first", "answer to middle", "answer to closing"],
+        )
+        self.assertEqual(task.prompts_run, ["opening", "first", "middle", "closing"])
 
     def test_workflow_completion_wins_when_more_input_is_buffered(self) -> None:
         source = (
