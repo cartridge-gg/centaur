@@ -28,6 +28,13 @@ trust boundary.
   background schedulers, or a second workflow state machine.
 - A checkpointed step must be replay-safe. Put external side effects inside a
   uniquely named step and keep names stable after deployment.
+- `request_id` only pairs a response with its request. It restarts on every
+  pass, and a replay skips the requests of checkpointed steps, so it names a
+  call only until the handler starts its first step. From then on, a request
+  that `api-rs` keys (`ctx.agent_turn`, `ctx.run_agents`, `ctx.post_to_slack`)
+  carries a `call_key`: the enclosing step's checkpoint name, or `task` outside
+  any step, and the call's position there. Send any new keyed request through
+  `WorkflowContext._keyed`.
 - Discovery is deterministic. Ignore non-workflow modules, reject duplicate
   workflow names, preserve allowlist behavior, and report load failures without
   corrupting the NDJSON stream.
