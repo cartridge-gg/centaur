@@ -6,9 +6,28 @@ import inspect
 import json
 import re
 import uuid
+from contextvars import ContextVar
 from typing import Any, Literal
 
 from api.app import WorkflowToolManager, WorkflowTools, bind_context_rpc, reset_context_rpc
+
+
+class _CallScope:
+    """Names the keyed calls made in one place: a step's body, or the handler
+    outside any step. A call's name is the place and the call's position there."""
+
+    def __init__(self, place: str) -> None:
+        self._place = place
+        self._calls = 0
+
+    def next_key(self) -> str:
+        self._calls += 1
+        return f"{self._place}:{self._calls}"
+
+
+# The scope of the step whose body is running. A task started in the body
+# inherits it; a nested step replaces it for its own body.
+_STEP_CALLS: ContextVar[_CallScope | None] = ContextVar("centaur_workflow_step_calls", default=None)
 
 
 @dataclasses.dataclass
@@ -64,7 +83,38 @@ class WorkflowContext:
         # applied to every ctx.agent_turn as a per-workflow default; explicit
         # per-call kwargs always win. See agent_turn().
         self._agent_defaults = dict(agent_defaults or {})
+        self._task_calls = _CallScope("task")
+        self._step_started = False
         self.tools = WorkflowTools(WorkflowToolManager(self._rpc))
+
+    def _keyed(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Name a request that api-rs keys (an agent turn, an agent batch, a
+        Slack post), so the same call gets the same key on every pass of the
+        task and no other call of the task gets it.
+
+        The request number cannot be that name. It restarts at 1 on every pass,
+        and a replay does not repeat the requests of a checkpointed step, so
+        after a durable sleep a new call can get the number an earlier call
+        had. api-rs would then answer a new agent turn with the earlier turn's
+        stored result.
+
+        A call in a step is named by the step's checkpoint and its position in
+        the step: checkpoint names are unique in a task, and a step that runs
+        again makes the same calls in the same order. A call outside any step
+        is named by its position among the calls outside any step, which every
+        pass repeats in the same order. Until the handler starts its first
+        step, no request can have been skipped, so the request number is stable
+        there; those calls stay unnamed and api-rs keys them by request number,
+        as it always has.
+        """
+        scope = _STEP_CALLS.get()
+        if scope is not None:
+            request["call_key"] = scope.next_key()
+        else:
+            key = self._task_calls.next_key()
+            if self._step_started:
+                request["call_key"] = key
+        return request
 
     def log(self, event: str, **fields: Any) -> None:
         self._rpc.notify(
@@ -85,6 +135,8 @@ class WorkflowContext:
         step_kind: str | None = None,
     ) -> Any:
         del retry, timeout
+        # From here on a replay can skip requests; see _keyed.
+        self._step_started = True
         request: dict[str, Any] = {"type": "ctx.step.get", "step": name}
         if step_kind:
             request["step_kind"] = step_kind
@@ -93,11 +145,13 @@ class WorkflowContext:
             return started.get("value")
 
         token = bind_context_rpc(self._rpc)
+        calls = _STEP_CALLS.set(_CallScope(f"step:{started['checkpoint_name']}"))
         try:
             value = fn()
             if inspect.isawaitable(value):
                 value = await value
         finally:
+            _STEP_CALLS.reset(calls)
             reset_context_rpc(token)
         await self._rpc.request(
             {
@@ -204,7 +258,7 @@ class WorkflowContext:
         args = {**self._agent_defaults, **kwargs}
         if text is not None:
             args.setdefault("text", text)
-        return await self._rpc.request({"type": "ctx.agent_turn", "args": args})
+        return await self._rpc.request(self._keyed({"type": "ctx.agent_turn", "args": args}))
 
     async def run_agent(self, *args: Any, text: str | None = None, **kwargs: Any) -> Any:
         if args:
@@ -238,7 +292,7 @@ class WorkflowContext:
         }
         if max_concurrency is not None:
             request["max_concurrency"] = max_concurrency
-        return await self._rpc.request(request)
+        return await self._rpc.request(self._keyed(request))
 
     async def start_workflow(
         self,
@@ -309,12 +363,14 @@ class WorkflowContext:
 
     async def post_to_slack(self, channel: str, text: str, **kwargs: Any) -> Any:
         return await self._rpc.request(
-            {
-                "type": "ctx.post_to_slack",
-                "channel": channel,
-                "text": text,
-                "args": kwargs,
-            }
+            self._keyed(
+                {
+                    "type": "ctx.post_to_slack",
+                    "channel": channel,
+                    "text": text,
+                    "args": kwargs,
+                }
+            )
         )
 
 

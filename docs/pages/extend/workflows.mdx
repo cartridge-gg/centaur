@@ -118,6 +118,15 @@ agent turn runs as. Schedules, webhooks, and child workflows are not affected.
 The handler may re-execute after a restart. Put external side effects behind
 `ctx.step(...)` so completed work is not repeated.
 
+Centaur keys an agent turn, an agent batch, and a `ctx.post_to_slack(...)`
+message by the place the handler calls it from: the enclosing step and the
+call's position in that step, or its position among the calls outside any step.
+A handler that re-executes and makes the same call again gets the earlier
+result, and a call it has not made before always runs. Keep the order of calls
+in a step stable, as you keep step names stable. To key a call yourself, pass
+`message_id` or `idempotency_key` to `ctx.agent_turn(...)`, or `client_msg_id`
+to `ctx.post_to_slack(...)`.
+
 These primitives compose into larger automations:
 
 - **Scheduled operations**: run a daily digest, weekly cleanup, periodic sync,
