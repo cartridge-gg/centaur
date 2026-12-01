@@ -411,6 +411,11 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// Stops claiming tasks. Tasks that are already claimed keep running.
+    pub fn stop_claiming(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
     pub async fn close(self) -> Result<()> {
         let _ = self.shutdown.send(true);
         self.join.await?
@@ -2579,6 +2584,64 @@ mod tests {
         );
 
         drop(worker);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_claiming_finishes_claimed_tasks_and_leaves_later_ones_pending() -> Result<()> {
+        let Some(pool) = optional_test_pool().await? else {
+            return Ok(());
+        };
+        let app = Client::from_pool_with_options(
+            pool,
+            ClientOptions {
+                queue_name: unique_queue("rust_stop_claiming"),
+                ..ClientOptions::default()
+            },
+        )?;
+        app.create_queue(None, Default::default()).await?;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        app.register_task("gated", {
+            let (started, release) = (started.clone(), release.clone());
+            move |_params: Value, _ctx| {
+                let (started, release) = (started.clone(), release.clone());
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(json!({"ok": true}))
+                }
+            }
+        })?;
+
+        let claimed = app.spawn("gated", json!({}), Default::default()).await?;
+        let worker = app.start_worker(WorkerOptions {
+            worker_id: Some("rust-stop-claiming-worker".to_string()),
+            concurrency: 2,
+            poll_interval: Duration::from_millis(25),
+            ..WorkerOptions::default()
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .map_err(|_| Error::Timeout("timed out waiting for the claimed task".to_string()))?;
+
+        worker.stop_claiming();
+        // Let a poll that is already in flight return before the next spawn.
+        sleep(Duration::from_millis(200)).await;
+        let later = app.spawn("gated", json!({}), Default::default()).await?;
+        sleep(Duration::from_millis(300)).await;
+        let later = app
+            .fetch_task_result(&later.task_id, None)
+            .await?
+            .expect("the later task should exist");
+        assert_eq!(later.state(), TaskResultState::Pending);
+
+        release.notify_one();
+        let snapshot = app
+            .await_task_result(&claimed.task_id, None, Some(Duration::from_secs(2)))
+            .await?;
+        assert_eq!(snapshot.state(), TaskResultState::Completed);
+        worker.close().await?;
         Ok(())
     }
 }

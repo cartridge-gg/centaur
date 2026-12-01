@@ -5006,6 +5006,10 @@ impl SandboxRuntime {
         Ok((handle.id, io))
     }
 
+    pub async fn list_observed(&self) -> Result<Vec<ObservedSandbox>, SessionRuntimeError> {
+        Ok(self.manager.list_observed().await?)
+    }
+
     pub async fn stop_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), SessionRuntimeError> {
         self.manager.stop(sandbox_id).await?;
         Ok(())

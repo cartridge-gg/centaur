@@ -202,6 +202,13 @@ impl AppState {
         self.initialized().map(|initialized| initialized.runtime)
     }
 
+    /// The workflow runtime, if initialization completed, for the shutdown
+    /// path.
+    pub fn workflow_runtime(&self) -> Option<WorkflowRuntime> {
+        self.initialized()
+            .and_then(|initialized| initialized.workflows)
+    }
+
     pub(crate) fn runtime(&self) -> Result<SessionRuntime, ApiError> {
         self.initialized()
             .map(|initialized| initialized.runtime)

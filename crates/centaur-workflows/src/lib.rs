@@ -37,6 +37,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+mod host_sandbox_reaper;
 pub mod slack_button_feedback;
 pub mod slack_buttons;
 
@@ -110,8 +111,8 @@ pub struct WorkflowRuntime {
 
 struct WorkflowRuntimeInner {
     client: Client,
-    _worker: Worker,
-    _schedule_worker: Worker,
+    worker: Worker,
+    schedule_worker: Worker,
     webhook_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowWebhook>>>,
     schedule_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowSchedule>>>,
     starter_registry: Arc<RwLock<WorkflowStarters>>,
@@ -789,6 +790,7 @@ impl WorkflowRuntime {
             "started absurd workflow schedule worker"
         );
 
+        host_sandbox_reaper::spawn(client.clone(), workflow_host_sandbox.runtime.clone());
         if let Some(interval) = workflow_reconcile_interval() {
             spawn_workflow_metadata_reconciler(
                 schedule_client.clone(),
@@ -809,8 +811,8 @@ impl WorkflowRuntime {
         Ok(Self {
             inner: Arc::new(WorkflowRuntimeInner {
                 client,
-                _worker: worker,
-                _schedule_worker: schedule_worker,
+                worker,
+                schedule_worker,
                 webhook_registry,
                 schedule_registry,
                 starter_registry,
@@ -818,6 +820,15 @@ impl WorkflowRuntime {
                 sandbox_startable,
             }),
         })
+    }
+
+    /// Stops claiming workflow runs and schedule ticks before process exit.
+    /// Claimed runs keep going until the process exits. A run claimed later
+    /// would lose its worker within seconds, hold its claim until it expires,
+    /// and leave its host sandbox behind.
+    pub fn stop_claiming(&self) {
+        self.inner.worker.stop_claiming();
+        self.inner.schedule_worker.stop_claiming();
     }
 
     pub async fn create_run(
@@ -2797,6 +2808,7 @@ async fn run_python_workflow_host_in_sandbox(
     spec.env
         .retain(|entry| entry.name != "CENTAUR_JWT_SIGNING_SECRET");
     spec = spec
+        .label(host_sandbox_reaper::WORKFLOW_RUN_ID_LABEL, ctx.run_id())
         // Also mask inheritance from the development-only local process backend.
         .env("CENTAUR_JWT_SIGNING_SECRET", "")
         .env("WORKFLOW_RUN_ID", ctx.run_id())
