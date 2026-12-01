@@ -1349,4 +1349,43 @@ mod tests {
             "authorization=Bearer it's"
         );
     }
+
+    #[test]
+    fn string_task_notification_user_event_preserves_pending_assistant_message() {
+        let mut normalizer = ClaudeEventNormalizer::default();
+        assert!(normalize(
+            &mut normalizer,
+            json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_1", "content": []}}}),
+        )
+        .is_empty());
+        assert!(normalize(
+            &mut normalizer,
+            json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}}),
+        )
+        .is_empty());
+        assert!(normalize(
+            &mut normalizer,
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Checking status."}}}),
+        )
+        .is_empty());
+        let notif_events = normalize(
+            &mut normalizer,
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>"
+                }
+            }),
+        );
+        assert!(notif_events.is_empty());
+        let final_events = normalize(
+            &mut normalizer,
+            json!({"type": "result", "subtype": "success", "result": "Checking status."}),
+        );
+        assert_eq!(
+            agent_texts(&final_events),
+            vec![(Some("end_turn".to_string()), "Checking status.".to_string())]
+        );
+    }
 }

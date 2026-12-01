@@ -332,12 +332,16 @@ impl AnthropicEventNormalizer {
                 ..
             } => {
                 let tool_use_result = tool_use_result.as_ref();
-                let results = message
+                let results: Vec<NormalizedToolResult> = message
                     .content
                     .into_iter()
                     .filter_map(|block| block.into_tool_result(tool_use_result))
                     .collect();
-                NormalizedEvent::ToolResults(results)
+                if results.is_empty() {
+                    NormalizedEvent::Ignored
+                } else {
+                    NormalizedEvent::ToolResults(results)
+                }
             }
             AnthropicStreamEvent::Result {
                 subtype,
@@ -377,8 +381,30 @@ pub struct AnthropicMessage {
     pub model: Option<String>,
     pub stop_reason: Option<String>,
     pub usage: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_content_blocks")]
     pub content: Vec<AnthropicContentBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawAnthropicContent {
+    Text(String),
+    Blocks(Vec<AnthropicContentBlock>),
+}
+
+fn deserialize_content_blocks<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<AnthropicContentBlock>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<RawAnthropicContent>::deserialize(deserializer)? {
+        Some(RawAnthropicContent::Blocks(blocks)) => Ok(blocks),
+        Some(RawAnthropicContent::Text(text)) if !text.is_empty() => {
+            Ok(vec![AnthropicContentBlock::Text { text }])
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 impl AnthropicMessage {
@@ -717,5 +743,41 @@ mod tests {
             error,
             "No conversation found with session ID: 11111111-2222-4333-8444-000000000000"
         );
+    }
+
+    #[test]
+    fn user_event_with_string_task_notification_content_parses_and_is_ignored() {
+        let line = r#"{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        let event = AnthropicStreamEvent::parse_json_line(line).expect("string user content");
+        assert!(matches!(
+            AnthropicEventNormalizer::default().normalize(event),
+            NormalizedEvent::Ignored
+        ));
+    }
+
+    #[test]
+    fn assistant_event_with_string_content_normalizes_to_agent_text() {
+        let line = r#"{"type":"assistant","message":{"id":"msg_str","content":"plain text"}}"#;
+        let event = AnthropicStreamEvent::parse_json_line(line).expect("string assistant content");
+        let NormalizedEvent::AssistantMessage { content, .. } =
+            AnthropicEventNormalizer::default().normalize(event)
+        else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(content.len(), 1);
+        assert!(matches!(
+            &content[0],
+            NormalizedContent::AgentText { text, .. } if text == "plain text"
+        ));
+    }
+
+    #[test]
+    fn user_event_with_null_content_is_ignored() {
+        let line = r#"{"type":"user","message":{"role":"user","content":null}}"#;
+        let event = AnthropicStreamEvent::parse_json_line(line).expect("null user content");
+        assert!(matches!(
+            AnthropicEventNormalizer::default().normalize(event),
+            NormalizedEvent::Ignored
+        ));
     }
 }
