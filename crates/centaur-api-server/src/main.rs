@@ -62,6 +62,9 @@ async fn main() -> Result<(), ServerError> {
             .with_graceful_shutdown(async move {
                 shutdown_signal().await;
                 info!("shutdown signal received; handing off in-flight executions");
+                if let Some(workflows) = shutdown_state.workflow_runtime() {
+                    workflows.stop_claiming();
+                }
                 // Hand off before axum starts draining connections: open SSE
                 // streams can keep the server future alive until SIGKILL, and
                 // the lease release must not be lost to that.
