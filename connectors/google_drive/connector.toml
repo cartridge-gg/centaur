@@ -1,4 +1,4 @@
-description = "Google Drive: search and list files and shared drives, download, upload, export, revisions, permissions, labels"
+description = "Google Drive: search and list files and shared drives, download, upload, move, export, revisions, permissions, labels"
 
 secrets = [
   { type = "oauth_token", grant = "refresh_token", name = "GOOGLE_TOKEN_JSON", token_endpoint = "https://oauth2.googleapis.com/token", hosts = [
