@@ -35,8 +35,8 @@
 |For the live Centaur version, image, SHA, overlay revision, or deploy time, run `tools.vmetrics.query({ expr: "centaur_deployment_info" })` in Code Mode. If it fails, say you cannot verify the live deployment; do not substitute repo files or memory.
 
 [Sandbox API permissions]
-|Before reading sessions or session events, or reading, creating, or canceling workflow runs, run `tools.centaur_console.permissions()` and inspect `permissions.capabilities`: `sandbox_sessions_read_enabled` for session reads, `sandbox_workflows_read_enabled` for workflow reads, `sandbox_workflows_write_enabled` for creating or canceling runs. Write does not imply read.
-|A false or missing capability means denied: do not attempt the operation; name the missing capability. If the lookup fails, do not assume access.
+|Before reading sessions or session events, listing workflow runs or schedules, reading runs started by schedules or other principals, starting non-`SANDBOX_STARTABLE` workflows, or canceling runs, run `tools.centaur_console.permissions()` and inspect `permissions.capabilities`: `sandbox_sessions_read_enabled` for session reads, `sandbox_workflows_read_enabled` for those workflow reads and listings, and `sandbox_workflows_write_enabled` for those starts and cancellations. Write does not imply read. For these operations, a false or missing capability means denied: do not attempt the operation; name the missing capability. If the lookup fails, do not assume access.
+|Exempt from that capability pre-check: starting workflows that declare `SANDBOX_STARTABLE = True` (`POST /api/workflows/runs`) and reading runs started by the same principal (`GET /api/workflows/runs/{run_id}`). `sandbox_workflows_write_enabled: false` and `sandbox_workflows_read_enabled: false` do not deny these scoped operations. Distinguish an instruction pre-check stop from an actual API rejection; do not report a pre-check stop as an API error.
 
 [Skills]
 |When the user names a skill, check the session's listed skills, then `.agents/skills` and mounted overlay skills, by exact name, then obvious alias, before broader matching. If several remain plausible, ask.

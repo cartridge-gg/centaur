@@ -343,6 +343,9 @@ async function revokeSecret(ctx: Ctx, grantsPath: string, secret: string, grante
  * The calling sandbox's redacted permissions: sandbox, proxy and principal ids, the principal's
  * sandbox capabilities, Slack channel permissions, OAuth credentials, connected tool names and
  * the redacted iron-proxy config. Use it to find out what this sandbox may do before planning work.
+ * `sandbox_workflows_write_enabled` and `sandbox_workflows_read_enabled` control broad workflow
+ * access; false values do not block starting workflows that declare `SANDBOX_STARTABLE = True`
+ * or reading runs this principal started, respectively.
  */
 export async function permissions(
   args: Record<string, never>,
@@ -847,8 +850,11 @@ export async function admin_remove_slack_permission(
 /**
  * Change selected sandbox capabilities of a principal (OID or foreign ID); unspecified ones are
  * unchanged. `repo_cache` is `none`, `public`, or `all`; `observability` allows logs and metrics;
- * `sessions_read` and `workflows_read` allow reading other sessions and workflow state;
- * `workflows_write` allows starting workflows. Console admins only.
+ * `sessions_read` allows reading other sessions. `workflows_read` allows broad workflow access:
+ * listing runs and schedules and reading runs started by schedules or other principals.
+ * `workflows_write` allows starting non-`SANDBOX_STARTABLE` workflows and canceling runs.
+ * These workflow capabilities are not required to start workflows that declare
+ * `SANDBOX_STARTABLE = True` or read runs this principal started. Console admins only.
  */
 export async function admin_set_sandbox_access(
   args: {
