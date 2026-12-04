@@ -399,6 +399,35 @@ export async function create_folder(
 }
 
 /**
+ * Move a file or folder into `new_parent_id` (a folder or shared drive id). `remove_parent_id`
+ * names the parent to take it out of; without it, the file leaves every current parent. Returns
+ * the moved file's metadata, including its new `parents`.
+ */
+export async function move_file(
+  args: { file_id: string; new_parent_id: string; remove_parent_id?: string },
+  ctx: Ctx,
+): Promise<{ file: DriveFile }> {
+  const fileId = driveId(args.file_id);
+  const newParent = driveId(args.new_parent_id);
+  const removeParents = args.remove_parent_id
+    ? [driveId(args.remove_parent_id)]
+    : (((await fileMetadata(ctx, fileId, "parents")).parents ?? []) as string[]).filter(
+        (parent) => parent !== newParent,
+      );
+  const file = await request(
+    ctx,
+    `/files/${encodeURIComponent(fileId)}${query({
+      addParents: newParent,
+      removeParents: removeParents.join(","),
+      supportsAllDrives: true,
+      fields: FILE_FIELDS,
+    })}`,
+    { method: "PATCH", body: {} },
+  );
+  return { file };
+}
+
+/**
  * List a file's revision history, newest first, following pages up to `max_results` (default 200,
  * page size at most 1000). Works for Google Docs, Sheets and Slides as well as binaries; Google
  * may omit older entries for heavily edited files. Each revision carries `exportLinks` (native

@@ -2799,4 +2799,105 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             .await;
         assert_eq!(response.result.unwrap(), serde_json::json!([]));
     }
+
+    /// The repository's google_drive connector, pointed at a mock Drive that
+    /// records each request as `METHOD path?query` and answers GETs with
+    /// `parents` of `old-a` and `old-b`.
+    async fn google_drive() -> (tempfile::TempDir, Engine, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let recorded = recorded.clone();
+            async move {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method(), request.uri()));
+                axum::Json(if request.method() == axum::http::Method::GET {
+                    serde_json::json!({ "parents": ["old-a", "old-b"] })
+                } else {
+                    serde_json::json!({ "id": "file-1", "name": "clip.mp4", "parents": ["new"] })
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // `ctx.env` is read once per process, so the base URL is swapped in the source.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = dir.path().join("connectors");
+        let lib = connectors.join("_lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for entry in std::fs::read_dir(repo.join("_lib")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, lib.join(path.file_name().unwrap())).unwrap();
+        }
+        let drive = connectors.join("google_drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(drive.join("connector.toml"), "description = \"Drive\"\n").unwrap();
+        let source = std::fs::read_to_string(repo.join("google_drive/index.ts")).unwrap();
+        let default_base = "\"https://www.googleapis.com/drive/v3\"";
+        assert!(source.contains(default_base));
+        std::fs::write(
+            drive.join("index.ts"),
+            source.replace(default_base, &format!("\"http://{address}\"")),
+        )
+        .unwrap();
+        let catalog = Catalog::load(&[connectors], false).unwrap();
+        let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
+        (dir, engine, requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn google_drive_move_file_removes_the_named_parent() {
+        let (_dir, engine, requests) = google_drive().await;
+        let response = exec(
+            &engine,
+            r#"return await tools.google_drive.move_file({
+                file_id: "file-1", new_parent_id: "new", remove_parent_id: "old-a",
+            });"#,
+            None,
+        )
+        .await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.result.unwrap()["file"]["parents"],
+            serde_json::json!(["new"])
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with(
+                "PATCH /files/file-1?addParents=new&removeParents=old-a&supportsAllDrives=true&"
+            ),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn google_drive_move_file_replaces_every_current_parent() {
+        let (_dir, engine, requests) = google_drive().await;
+        let response = exec(
+            &engine,
+            r#"return await tools.google_drive.move_file({ file_id: "file-1", new_parent_id: "new" });"#,
+            None,
+        )
+        .await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.result.unwrap()["file"]["id"], "file-1");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(
+            requests[0],
+            "GET /files/file-1?fields=parents&supportsAllDrives=true"
+        );
+        assert!(
+            requests[1].starts_with(
+                "PATCH /files/file-1?addParents=new&removeParents=old-a%2Cold-b&supportsAllDrives=true&"
+            ),
+            "{requests:?}"
+        );
+    }
 }
