@@ -593,6 +593,8 @@ where
 struct ScheduleTickInput {
     schedule_id: String,
     scheduled_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spec_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1799,14 +1801,26 @@ async fn reconcile_schedules(
     client: &Client,
     schedules: &BTreeMap<String, RegisteredWorkflowSchedule>,
 ) -> Result<(), WorkflowRuntimeError> {
-    for schedule in schedules.values().filter(|schedule| schedule.enabled) {
-        let next_run_at = next_schedule_time(schedule, Utc::now())?;
-        let spawned = ensure_schedule_tick(client, schedule, next_run_at).await?;
+    for schedule in schedules.values() {
+        if !schedule.enabled {
+            let cancelled = cancel_inactive_schedule_ticks(client, &schedule.schedule_id).await?;
+            if cancelled > 0 {
+                info!(
+                    schedule_id = %schedule.schedule_id,
+                    workflow_name = %schedule.workflow_name,
+                    cancelled,
+                    "cancelled pending schedule ticks for disabled workflow schedule"
+                );
+            }
+            continue;
+        }
+        let outcome = ensure_schedule_tick(client, schedule, None).await?;
         info!(
             schedule_id = %schedule.schedule_id,
             workflow_name = %schedule.workflow_name,
-            next_run_at = %next_run_at.to_rfc3339(),
-            spawned,
+            next_run_at = %outcome.next_run_at.to_rfc3339(),
+            spawned = outcome.spawned,
+            cancelled = outcome.cancelled,
             "reconciled absurd workflow schedule"
         );
     }
@@ -2321,6 +2335,28 @@ async fn run_schedule_tick(
             }));
         }
     };
+    if is_stale_woken_schedule_tick(&schedule, &input).map_err(absurd_error)? {
+        let outcome = ensure_schedule_tick(&schedule_client, &schedule, Some(ctx.task_id()))
+            .await
+            .map_err(absurd_error)?;
+        info!(
+            schedule_id = %schedule.schedule_id,
+            workflow_name = %schedule.workflow_name,
+            scheduled_at = %input.scheduled_at.to_rfc3339(),
+            next_run_at = %outcome.next_run_at.to_rfc3339(),
+            spawned = outcome.spawned,
+            cancelled = outcome.cancelled,
+            "skipping stale workflow schedule tick after schedule change"
+        );
+        return Ok(json!({
+            "schedule_id": schedule.schedule_id,
+            "workflow_name": schedule.workflow_name,
+            "scheduled_at": input.scheduled_at.to_rfc3339(),
+            "skipped": true,
+            "reason": "schedule_changed",
+            "next_run_at": outcome.next_run_at.to_rfc3339(),
+        }));
+    }
     let fire_key = format!(
         "schedule:{}:{}",
         schedule.schedule_id,
@@ -2360,38 +2396,276 @@ async fn run_schedule_tick(
     }))
 }
 
+const MAX_CANCELLED_TICK_REPLACEMENTS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduleTickReconcileOutcome {
+    spawned: bool,
+    cancelled: usize,
+    next_run_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveScheduleTick {
+    task_id: String,
+    state: String,
+    scheduled_at: Option<DateTime<Utc>>,
+    spec_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduleTickReconcilePlan {
+    cancel_task_ids: Vec<String>,
+    spawn_new_tick: bool,
+}
+
+fn schedule_spec_fingerprint(schedule: &RegisteredWorkflowSchedule) -> String {
+    let canonical = match &schedule.kind {
+        WorkflowScheduleKind::Cron { cron } => {
+            let normalized = normalize_cron_expression(cron)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_uppercase();
+            format!("cron:{}:{normalized}", schedule.timezone.trim())
+        }
+        WorkflowScheduleKind::Interval { interval_seconds } => {
+            format!("interval:{interval_seconds}")
+        }
+    };
+    sha256_hex(&canonical)[..16].to_owned()
+}
+
+fn schedule_tick_idempotency_key(
+    schedule_id: &str,
+    spec_fingerprint: &str,
+    scheduled_at: DateTime<Utc>,
+    after_task_id: Option<&str>,
+) -> String {
+    let base = format!(
+        "schedule-tick:{schedule_id}:{spec_fingerprint}:{}",
+        scheduled_at.to_rfc3339()
+    );
+    match after_task_id {
+        Some(task_id) => format!("{base}:after:{task_id}"),
+        None => base,
+    }
+}
+
+fn cron_matches_timestamp(
+    schedule: &RegisteredWorkflowSchedule,
+    timestamp: DateTime<Utc>,
+) -> Result<bool, WorkflowRuntimeError> {
+    let before = timestamp - chrono::Duration::seconds(1);
+    Ok(next_schedule_time(schedule, before)? == timestamp)
+}
+
+fn is_stale_woken_schedule_tick(
+    schedule: &RegisteredWorkflowSchedule,
+    input: &ScheduleTickInput,
+) -> Result<bool, WorkflowRuntimeError> {
+    if let Some(fingerprint) = input.spec_fingerprint.as_deref() {
+        return Ok(fingerprint != schedule_spec_fingerprint(schedule));
+    }
+    match &schedule.kind {
+        WorkflowScheduleKind::Cron { .. } => {
+            Ok(!cron_matches_timestamp(schedule, input.scheduled_at)?)
+        }
+        WorkflowScheduleKind::Interval { .. } => Ok(false),
+    }
+}
+
+fn is_compatible_active_tick(
+    schedule: &RegisteredWorkflowSchedule,
+    expected_fingerprint: &str,
+    next_run_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    tick: &ActiveScheduleTick,
+) -> Result<bool, WorkflowRuntimeError> {
+    if let Some(fingerprint) = tick.spec_fingerprint.as_deref() {
+        return Ok(fingerprint == expected_fingerprint);
+    }
+    let Some(scheduled_at) = tick.scheduled_at else {
+        return Ok(false);
+    };
+    match &schedule.kind {
+        WorkflowScheduleKind::Cron { .. } => {
+            if scheduled_at == next_run_at {
+                Ok(true)
+            } else if scheduled_at <= now {
+                cron_matches_timestamp(schedule, scheduled_at)
+            } else {
+                Ok(false)
+            }
+        }
+        WorkflowScheduleKind::Interval { interval_seconds } => {
+            let max_scheduled_at = now
+                + chrono::Duration::from_std(Duration::from_secs(*interval_seconds)).map_err(
+                    |error| {
+                        WorkflowRuntimeError::BadRequest(format!(
+                            "invalid interval for schedule {:?}: {error}",
+                            schedule.schedule_id
+                        ))
+                    },
+                )?;
+            Ok(scheduled_at <= max_scheduled_at)
+        }
+    }
+}
+
+fn plan_schedule_tick_reconciliation(
+    schedule: &RegisteredWorkflowSchedule,
+    active_ticks: &[ActiveScheduleTick],
+    next_run_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<ScheduleTickReconcilePlan, WorkflowRuntimeError> {
+    if active_ticks.iter().any(|tick| tick.state == "running") {
+        return Ok(ScheduleTickReconcilePlan {
+            cancel_task_ids: Vec::new(),
+            spawn_new_tick: false,
+        });
+    }
+    let expected_fingerprint = schedule_spec_fingerprint(schedule);
+    let mut has_compatible = false;
+    let mut cancel_task_ids = Vec::new();
+    for tick in active_ticks {
+        if is_compatible_active_tick(schedule, &expected_fingerprint, next_run_at, now, tick)? {
+            has_compatible = true;
+        } else {
+            cancel_task_ids.push(tick.task_id.clone());
+        }
+    }
+    Ok(ScheduleTickReconcilePlan {
+        cancel_task_ids,
+        spawn_new_tick: !has_compatible,
+    })
+}
+
+async fn acquire_schedule_reconcile_lock(
+    client: &Client,
+    schedule_id: &str,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, WorkflowRuntimeError> {
+    let mut tx = client.pool().begin().await?;
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('centaur:workflow-schedule:' || $1, 0))",
+    )
+    .bind(schedule_id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
 async fn ensure_schedule_tick(
     client: &Client,
     schedule: &RegisteredWorkflowSchedule,
-    scheduled_at: DateTime<Utc>,
-) -> Result<bool, WorkflowRuntimeError> {
-    if has_active_schedule_tick(client, &schedule.schedule_id).await? {
-        return Ok(false);
+    exclude_task_id: Option<&str>,
+) -> Result<ScheduleTickReconcileOutcome, WorkflowRuntimeError> {
+    let lock_tx = acquire_schedule_reconcile_lock(client, &schedule.schedule_id).await?;
+    let now = Utc::now();
+    let scheduled_at = next_schedule_time(schedule, now)?;
+    let active_ticks =
+        fetch_active_schedule_ticks(client, &schedule.schedule_id, exclude_task_id).await?;
+    let plan = plan_schedule_tick_reconciliation(schedule, &active_ticks, scheduled_at, now)?;
+    for task_id in &plan.cancel_task_ids {
+        client
+            .cancel_task(task_id, Some(WORKFLOW_SCHEDULE_QUEUE))
+            .await?;
     }
-    spawn_schedule_tick(client, schedule, scheduled_at).await?;
-    Ok(true)
+    if plan.spawn_new_tick {
+        spawn_schedule_tick(client, schedule, scheduled_at).await?;
+    }
+    lock_tx.commit().await?;
+    Ok(ScheduleTickReconcileOutcome {
+        spawned: plan.spawn_new_tick,
+        cancelled: plan.cancel_task_ids.len(),
+        next_run_at: scheduled_at,
+    })
 }
 
-async fn has_active_schedule_tick(
+async fn cancel_inactive_schedule_ticks(
     client: &Client,
     schedule_id: &str,
-) -> Result<bool, WorkflowRuntimeError> {
+) -> Result<usize, WorkflowRuntimeError> {
+    let lock_tx = acquire_schedule_reconcile_lock(client, schedule_id).await?;
+    let active_ticks = fetch_active_schedule_ticks(client, schedule_id, None).await?;
+    let mut cancelled = 0;
+    for tick in active_ticks {
+        if tick.state == "running" {
+            continue;
+        }
+        client
+            .cancel_task(&tick.task_id, Some(WORKFLOW_SCHEDULE_QUEUE))
+            .await?;
+        cancelled += 1;
+    }
+    lock_tx.commit().await?;
+    Ok(cancelled)
+}
+
+async fn fetch_active_schedule_ticks(
+    client: &Client,
+    schedule_id: &str,
+    exclude_task_id: Option<&str>,
+) -> Result<Vec<ActiveScheduleTick>, WorkflowRuntimeError> {
     let (task_table, _) = absurd_queue_tables(WORKFLOW_SCHEDULE_QUEUE)?;
-    let row = sqlx::query(&format!(
+    let rows = sqlx::query(&format!(
         r#"
-        select 1
+        select
+            t.task_id::text as task_id,
+            t.state as state,
+            t.params->>'scheduled_at' as scheduled_at,
+            t.params->>'spec_fingerprint' as spec_fingerprint
         from {task_table} t
         where t.task_name = $1
           and t.params->>'schedule_id' = $2
           and t.state not in {ABSURD_TERMINAL_TASK_STATES}
-        limit 1
+          and ($3::text is null or t.task_id::text <> $3)
+        order by t.task_id asc
         "#,
     ))
     .bind(WORKFLOW_SCHEDULE_TASK)
     .bind(schedule_id)
+    .bind(exclude_task_id)
+    .fetch_all(client.pool())
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let task_id: String = row.try_get("task_id")?;
+            let state: String = row.try_get("state")?;
+            let scheduled_at_raw: Option<String> = row.try_get("scheduled_at")?;
+            let scheduled_at = scheduled_at_raw.as_deref().and_then(|raw| {
+                DateTime::parse_from_rfc3339(raw)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+            });
+            let spec_fingerprint: Option<String> = row.try_get("spec_fingerprint")?;
+            Ok(ActiveScheduleTick {
+                task_id,
+                state,
+                scheduled_at,
+                spec_fingerprint,
+            })
+        })
+        .collect()
+}
+
+async fn is_schedule_tick_cancelled(
+    client: &Client,
+    task_id: &str,
+) -> Result<bool, WorkflowRuntimeError> {
+    let (task_table, _) = absurd_queue_tables(WORKFLOW_SCHEDULE_QUEUE)?;
+    let state: Option<String> = sqlx::query_scalar(&format!(
+        r#"
+        select t.state
+        from {task_table} t
+        where t.task_id = $1::uuid
+        limit 1
+        "#,
+    ))
+    .bind(task_id)
     .fetch_optional(client.pool())
     .await?;
-    Ok(row.is_some())
+    Ok(state.as_deref() == Some("cancelled"))
 }
 
 async fn spawn_schedule_tick(
@@ -2399,31 +2673,46 @@ async fn spawn_schedule_tick(
     schedule: &RegisteredWorkflowSchedule,
     scheduled_at: DateTime<Utc>,
 ) -> Result<(), WorkflowRuntimeError> {
-    client
-        .spawn(
-            WORKFLOW_SCHEDULE_TASK,
-            ScheduleTickInput {
-                schedule_id: schedule.schedule_id.clone(),
-                scheduled_at,
-            },
-            SpawnOptions {
-                idempotency_key: Some(format!(
-                    "schedule-tick:{}:{}",
-                    schedule.schedule_id,
-                    scheduled_at.to_rfc3339()
-                )),
-                max_attempts: Some(10),
-                retry_strategy: Some(RetryStrategy {
-                    kind: RetryKind::Fixed,
-                    base_seconds: Some(30.0),
-                    factor: None,
-                    max_seconds: None,
-                }),
-                ..SpawnOptions::default()
-            },
-        )
-        .await?;
-    Ok(())
+    let spec_fingerprint = schedule_spec_fingerprint(schedule);
+    let mut after_task_id: Option<String> = None;
+    for _ in 0..=MAX_CANCELLED_TICK_REPLACEMENTS {
+        let idempotency_key = schedule_tick_idempotency_key(
+            &schedule.schedule_id,
+            &spec_fingerprint,
+            scheduled_at,
+            after_task_id.as_deref(),
+        );
+        let spawned = client
+            .spawn(
+                WORKFLOW_SCHEDULE_TASK,
+                ScheduleTickInput {
+                    schedule_id: schedule.schedule_id.clone(),
+                    scheduled_at,
+                    spec_fingerprint: Some(spec_fingerprint.clone()),
+                },
+                SpawnOptions {
+                    idempotency_key: Some(idempotency_key),
+                    max_attempts: Some(10),
+                    retry_strategy: Some(RetryStrategy {
+                        kind: RetryKind::Fixed,
+                        base_seconds: Some(30.0),
+                        factor: None,
+                        max_seconds: None,
+                    }),
+                    ..SpawnOptions::default()
+                },
+            )
+            .await?;
+        if spawned.created || !is_schedule_tick_cancelled(client, &spawned.task_id).await? {
+            return Ok(());
+        }
+        after_task_id = Some(spawned.task_id);
+    }
+    Err(WorkflowRuntimeError::Internal(format!(
+        "exhausted cancelled schedule tick replacement keys for {:?} at {}",
+        schedule.schedule_id,
+        scheduled_at.to_rfc3339()
+    )))
 }
 
 fn next_schedule_time_after_tick(
@@ -5503,6 +5792,471 @@ mod tests {
         let next = next_schedule_time_after_tick(&schedule, scheduled_at, now).unwrap();
 
         assert_eq!(next, Utc.with_ymd_and_hms(2026, 6, 16, 12, 30, 0).unwrap());
+    }
+
+    #[test]
+    fn schedule_spec_fingerprint_tracks_timing_fields_only() {
+        let base = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+            "input": {"channel": "C1"},
+        }))
+        .unwrap();
+        let same_timing_diff_input_and_case = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "0  45 15 * * mon",
+            "timezone": "UTC",
+            "enabled": true,
+            "input": {"channel": "C2"},
+        }))
+        .unwrap();
+        let different_cron = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "30 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let different_tz = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "America/Los_Angeles",
+            "enabled": true,
+        }))
+        .unwrap();
+        let interval_a = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": "poll",
+            "interval_seconds": 300,
+            "enabled": true,
+        }))
+        .unwrap();
+        let interval_b = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": "poll",
+            "interval_seconds": 600,
+            "enabled": true,
+        }))
+        .unwrap();
+
+        assert_eq!(
+            schedule_spec_fingerprint(&base),
+            schedule_spec_fingerprint(&same_timing_diff_input_and_case)
+        );
+        assert_ne!(
+            schedule_spec_fingerprint(&base),
+            schedule_spec_fingerprint(&different_cron)
+        );
+        assert_ne!(
+            schedule_spec_fingerprint(&base),
+            schedule_spec_fingerprint(&different_tz)
+        );
+        assert_ne!(
+            schedule_spec_fingerprint(&interval_a),
+            schedule_spec_fingerprint(&interval_b)
+        );
+    }
+
+    #[test]
+    fn reconcile_plan_replaces_stale_tick_when_cron_changes() {
+        let old_schedule = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "30 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let new_schedule = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 16, 0, 0).unwrap();
+        let next_run_at = next_schedule_time(&new_schedule, now).unwrap();
+        let active = vec![ActiveScheduleTick {
+            task_id: "tick-old".to_owned(),
+            state: "sleeping".to_owned(),
+            scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 30, 0).unwrap()),
+            spec_fingerprint: Some(schedule_spec_fingerprint(&old_schedule)),
+        }];
+
+        let plan =
+            plan_schedule_tick_reconciliation(&new_schedule, &active, next_run_at, now).unwrap();
+
+        assert_eq!(
+            plan,
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: vec!["tick-old".to_owned()],
+                spawn_new_tick: true,
+            }
+        );
+    }
+
+    #[test]
+    fn reconcile_plan_replaces_legacy_cron_tick_with_mismatched_fire_time() {
+        let schedule = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 16, 0, 0).unwrap();
+        let next_run_at = next_schedule_time(&schedule, now).unwrap();
+        let stale_legacy = vec![ActiveScheduleTick {
+            task_id: "tick-legacy-1530".to_owned(),
+            state: "sleeping".to_owned(),
+            scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 30, 0).unwrap()),
+            spec_fingerprint: None,
+        }];
+
+        let plan =
+            plan_schedule_tick_reconciliation(&schedule, &stale_legacy, next_run_at, now).unwrap();
+        assert_eq!(
+            plan,
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: vec!["tick-legacy-1530".to_owned()],
+                spawn_new_tick: true,
+            }
+        );
+
+        let matching_legacy = vec![ActiveScheduleTick {
+            task_id: "tick-legacy-1545".to_owned(),
+            state: "sleeping".to_owned(),
+            scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 0).unwrap()),
+            spec_fingerprint: None,
+        }];
+        let keep_plan =
+            plan_schedule_tick_reconciliation(&schedule, &matching_legacy, next_run_at, now)
+                .unwrap();
+        assert_eq!(
+            keep_plan,
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: Vec::new(),
+                spawn_new_tick: false,
+            }
+        );
+
+        // Already-due legacy tick whose timestamp still matches the cron stays put,
+        // while an already-due legacy tick from an old cron is cancelled.
+        let due_now = Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 5).unwrap();
+        let next_after_due = next_schedule_time(&schedule, due_now).unwrap();
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule, &matching_legacy, next_after_due, due_now)
+                .unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: Vec::new(),
+                spawn_new_tick: false,
+            }
+        );
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule, &stale_legacy, next_after_due, due_now)
+                .unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: vec!["tick-legacy-1530".to_owned()],
+                spawn_new_tick: true,
+            }
+        );
+    }
+
+    #[test]
+    fn reconcile_plan_keeps_interval_ticks_without_churn_and_replaces_changed_intervals() {
+        let schedule_600 = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": "poll",
+            "interval_seconds": 600,
+            "enabled": true,
+        }))
+        .unwrap();
+        let schedule_300 = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": "poll",
+            "interval_seconds": 300,
+            "enabled": true,
+        }))
+        .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 7, 15, 0, 0).unwrap();
+        let active = vec![ActiveScheduleTick {
+            task_id: "tick-1".to_owned(),
+            state: "sleeping".to_owned(),
+            scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 4, 0).unwrap()),
+            spec_fingerprint: Some(schedule_spec_fingerprint(&schedule_600)),
+        }];
+
+        // Even though next_schedule_time(now) shifts every reconcile pass, a
+        // matching interval tick is kept without churn.
+        let next_600 = next_schedule_time(&schedule_600, now).unwrap();
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule_600, &active, next_600, now).unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: Vec::new(),
+                spawn_new_tick: false,
+            }
+        );
+
+        // Changing interval_seconds replaces the sleeping tick.
+        let next_300 = next_schedule_time(&schedule_300, now).unwrap();
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule_300, &active, next_300, now).unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: vec!["tick-1".to_owned()],
+                spawn_new_tick: true,
+            }
+        );
+    }
+
+    #[test]
+    fn reconcile_plan_waits_for_running_tick_and_preserves_retrying_successor() {
+        let schedule = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 1).unwrap();
+        let next_run_at = next_schedule_time(&schedule, now).unwrap();
+        let running = vec![ActiveScheduleTick {
+            task_id: "tick-running".to_owned(),
+            state: "running".to_owned(),
+            scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 30, 0).unwrap()),
+            spec_fingerprint: Some("stale".to_owned()),
+        }];
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule, &running, next_run_at, now).unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: Vec::new(),
+                spawn_new_tick: false,
+            }
+        );
+
+        // If an earlier tick enters retry sleep after spawning its successor,
+        // both ticks match the current spec and neither should be cancelled.
+        let fp = schedule_spec_fingerprint(&schedule);
+        let retry_with_successor = vec![
+            ActiveScheduleTick {
+                task_id: "tick-retrying".to_owned(),
+                state: "sleeping".to_owned(),
+                scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 0).unwrap()),
+                spec_fingerprint: Some(fp.clone()),
+            },
+            ActiveScheduleTick {
+                task_id: "tick-successor".to_owned(),
+                state: "sleeping".to_owned(),
+                scheduled_at: Some(Utc.with_ymd_and_hms(2026, 12, 14, 15, 45, 0).unwrap()),
+                spec_fingerprint: Some(fp),
+            },
+        ];
+        assert_eq!(
+            plan_schedule_tick_reconciliation(&schedule, &retry_with_successor, next_run_at, now)
+                .unwrap(),
+            ScheduleTickReconcilePlan {
+                cancel_task_ids: Vec::new(),
+                spawn_new_tick: false,
+            }
+        );
+    }
+
+    #[test]
+    fn stale_woken_schedule_tick_detects_changed_fingerprint_and_legacy_cron() {
+        let schedule = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": "weekly-brief",
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))
+        .unwrap();
+        let matching = ScheduleTickInput {
+            schedule_id: "weekly-brief".to_owned(),
+            scheduled_at: Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 0).unwrap(),
+            spec_fingerprint: Some(schedule_spec_fingerprint(&schedule)),
+        };
+        let mismatched_fp = ScheduleTickInput {
+            schedule_id: "weekly-brief".to_owned(),
+            scheduled_at: Utc.with_ymd_and_hms(2026, 12, 7, 15, 30, 0).unwrap(),
+            spec_fingerprint: Some("0000000000000000".to_owned()),
+        };
+        let legacy_stale = ScheduleTickInput {
+            schedule_id: "weekly-brief".to_owned(),
+            scheduled_at: Utc.with_ymd_and_hms(2026, 12, 7, 15, 30, 0).unwrap(),
+            spec_fingerprint: None,
+        };
+        let legacy_valid = ScheduleTickInput {
+            schedule_id: "weekly-brief".to_owned(),
+            scheduled_at: Utc.with_ymd_and_hms(2026, 12, 7, 15, 45, 0).unwrap(),
+            spec_fingerprint: None,
+        };
+
+        assert!(!is_stale_woken_schedule_tick(&schedule, &matching).unwrap());
+        assert!(is_stale_woken_schedule_tick(&schedule, &mismatched_fp).unwrap());
+        assert!(is_stale_woken_schedule_tick(&schedule, &legacy_stale).unwrap());
+        assert!(!is_stale_woken_schedule_tick(&schedule, &legacy_valid).unwrap());
+
+        let legacy_json: ScheduleTickInput = serde_json::from_value(json!({
+            "schedule_id": "weekly-brief",
+            "scheduled_at": "2026-12-07T15:30:00Z",
+        }))
+        .unwrap();
+        assert_eq!(legacy_json.spec_fingerprint, None);
+    }
+
+    #[test]
+    fn schedule_tick_idempotency_key_chains_deterministically_after_cancellation() {
+        let scheduled_at = Utc.with_ymd_and_hms(2026, 12, 14, 15, 45, 0).unwrap();
+        let base =
+            schedule_tick_idempotency_key("weekly-brief", "abcdef0123456789", scheduled_at, None);
+        let replaced = schedule_tick_idempotency_key(
+            "weekly-brief",
+            "abcdef0123456789",
+            scheduled_at,
+            Some("task-1"),
+        );
+
+        assert_eq!(
+            base,
+            "schedule-tick:weekly-brief:abcdef0123456789:2026-12-14T15:45:00+00:00"
+        );
+        assert_eq!(
+            replaced,
+            "schedule-tick:weekly-brief:abcdef0123456789:2026-12-14T15:45:00+00:00:after:task-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_schedule_ticks_handles_cron_change_revert_disable_and_concurrency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("SESSION_SQLX_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL"))
+            .or_else(|_| std::env::var("ABSURD_TEST_DATABASE_URL"))
+        else {
+            eprintln!("skipping schedule reconcile DB test: set SESSION_SQLX_TEST_DATABASE_URL");
+            return Ok(());
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let installed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'absurd')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if !installed {
+            sqlx::raw_sql(include_str!(
+                "../../centaur-session-sqlx/migrations/0007_absurd_workflows.sql"
+            ))
+            .execute(&pool)
+            .await?;
+        }
+        let client = Client::from_pool_with_options(
+            pool,
+            ClientOptions {
+                queue_name: WORKFLOW_SCHEDULE_QUEUE.to_owned(),
+                ..ClientOptions::default()
+            },
+        )?;
+        client
+            .create_queue(Some(WORKFLOW_SCHEDULE_QUEUE), CreateQueueOptions::default())
+            .await?;
+        client.register_task_with(
+            TaskRegistrationOptions::new(WORKFLOW_SCHEDULE_TASK),
+            |_input: ScheduleTickInput, _ctx| async move { Ok(json!({})) },
+        )?;
+
+        let cron_id = format!("test-cron-{}", uuid::Uuid::new_v4().simple());
+        let cron_a = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": cron_id,
+            "cron": "30 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))?;
+        let cron_b = normalize_schedule(json!({
+            "workflow_name": "weekly_brief",
+            "schedule_id": cron_id,
+            "cron": "45 15 * * MON",
+            "timezone": "UTC",
+            "enabled": true,
+        }))?;
+
+        // Initial reconcile creates one tick for cron A.
+        let first = ensure_schedule_tick(&client, &cron_a, None).await?;
+        assert!(first.spawned);
+        assert_eq!(first.cancelled, 0);
+
+        // Changing cron A -> B cancels A's tick and spawns B's tick.
+        let changed = ensure_schedule_tick(&client, &cron_b, None).await?;
+        assert!(changed.spawned);
+        assert_eq!(changed.cancelled, 1);
+
+        // Reverting B -> A re-arms A cleanly even though A's original timestamp was cancelled.
+        let reverted = ensure_schedule_tick(&client, &cron_a, None).await?;
+        assert!(reverted.spawned);
+        assert_eq!(reverted.cancelled, 1);
+        let active_after_revert = fetch_active_schedule_ticks(&client, &cron_id, None).await?;
+        assert_eq!(active_after_revert.len(), 1);
+        assert_eq!(
+            active_after_revert[0].spec_fingerprint.as_deref(),
+            Some(schedule_spec_fingerprint(&cron_a).as_str())
+        );
+
+        // Disabling cancels pending tick; re-enabling spawns a fresh tick.
+        let disabled_cancelled = cancel_inactive_schedule_ticks(&client, &cron_id).await?;
+        assert_eq!(disabled_cancelled, 1);
+        assert!(
+            fetch_active_schedule_ticks(&client, &cron_id, None)
+                .await?
+                .is_empty()
+        );
+        let reenabled = ensure_schedule_tick(&client, &cron_a, None).await?;
+        assert!(reenabled.spawned);
+        assert_eq!(
+            fetch_active_schedule_ticks(&client, &cron_id, None)
+                .await?
+                .len(),
+            1
+        );
+
+        // Concurrent replacement of a changed interval schedule produces only one active tick.
+        let interval_id = format!("test-interval-{}", uuid::Uuid::new_v4().simple());
+        let interval_old = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": interval_id,
+            "interval_seconds": 600,
+            "enabled": true,
+        }))?;
+        let interval_new = normalize_schedule(json!({
+            "workflow_name": "poll",
+            "schedule_id": interval_id,
+            "interval_seconds": 300,
+            "enabled": true,
+        }))?;
+        let _ = ensure_schedule_tick(&client, &interval_old, None).await?;
+        let (r1, r2) = tokio::join!(
+            ensure_schedule_tick(&client, &interval_new, None),
+            ensure_schedule_tick(&client, &interval_new, None),
+        );
+        let (r1, r2) = (r1?, r2?);
+        assert_eq!(usize::from(r1.spawned) + usize::from(r2.spawned), 1);
+        let active_interval = fetch_active_schedule_ticks(&client, &interval_id, None).await?;
+        assert_eq!(active_interval.len(), 1);
+        assert_eq!(
+            active_interval[0].spec_fingerprint.as_deref(),
+            Some(schedule_spec_fingerprint(&interval_new).as_str())
+        );
+        let _ = cancel_inactive_schedule_ticks(&client, &cron_id).await?;
+        let _ = cancel_inactive_schedule_ticks(&client, &interval_id).await?;
+        Ok(())
     }
 
     #[test]
