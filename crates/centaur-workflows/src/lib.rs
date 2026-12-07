@@ -6168,6 +6168,10 @@ mod tests {
         client
             .create_queue(Some(WORKFLOW_SCHEDULE_QUEUE), CreateQueueOptions::default())
             .await?;
+        client.register_task_with(
+            TaskRegistrationOptions::new(WORKFLOW_SCHEDULE_TASK),
+            |_input: ScheduleTickInput, _ctx| async move { Ok(json!({})) },
+        )?;
 
         let cron_id = format!("test-cron-{}", uuid::Uuid::new_v4().simple());
         let cron_a = normalize_schedule(json!({
