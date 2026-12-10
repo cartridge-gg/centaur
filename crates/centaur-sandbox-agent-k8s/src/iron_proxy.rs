@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 use crate::{
-    AgentSandboxBackend, MANAGED_BY_LABEL, MANAGED_BY_VALUE, OBSERVABILITY_ENABLED_LABEL,
-    OtlpEgressTarget, SANDBOX_ID_LABEL, is_not_found, map_kube_error,
+    AgentSandboxBackend, AgentSandboxConfig, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
+    OBSERVABILITY_ENABLED_LABEL, OtlpEgressTarget, SANDBOX_ID_LABEL, is_not_found, map_kube_error,
 };
 
 const IRON_PROXY_LABEL: &str = "centaur.ai/iron-proxy";
@@ -146,6 +146,14 @@ pub struct IronProxyConfig {
     pub company_context_url: Option<String>,
     pub company_context_pod_labels: BTreeMap<String, String>,
     pub resources: Option<ResourceRequirements>,
+    /// Placement of the proxy pods apart from their sandboxes. Each `None`
+    /// inherits the sandbox's value ([`crate::AgentSandboxConfig`]); `Some`
+    /// replaces it, and an empty value (`{}`, `[]`, `Some(None)`) clears it,
+    /// so proxies can run on other nodes, or without the sandbox's
+    /// RuntimeClass.
+    pub node_selector: Option<BTreeMap<String, String>>,
+    pub tolerations: Option<Vec<k8s_openapi::api::core::v1::Toleration>>,
+    pub runtime_class_name: Option<Option<String>>,
 }
 
 impl IronProxyConfig {
@@ -195,6 +203,9 @@ impl IronProxyConfig {
                 "company-context".to_owned(),
             )]),
             resources: None,
+            node_selector: None,
+            tolerations: None,
+            runtime_class_name: None,
         }
     }
 }
@@ -517,13 +528,7 @@ impl AgentSandboxBackend {
                     iron_proxy,
                     resolved,
                     &sync,
-                    ProxyPodScheduling {
-                        annotations: &self.config.pod_annotations,
-                        node_selector: &self.config.node_selector,
-                        tolerations: &self.config.tolerations,
-                        runtime_class_name: self.config.runtime_class_name.as_deref(),
-                        priority_class_name: self.config.priority_class_name.as_deref(),
-                    },
+                    ProxyPodScheduling::new(&self.config, iron_proxy),
                 ),
             )
             .await
@@ -1597,8 +1602,8 @@ pub(crate) fn sandbox_ca_volume_json(iron_proxy: &IronProxyConfig) -> Value {
     })
 }
 
-/// Pod-scheduling knobs copied from [`AgentSandboxConfig`] onto each proxy
-/// pod so it lands under the same constraints as its sandbox.
+/// Pod-scheduling knobs for each proxy pod: the sandbox's, from
+/// [`AgentSandboxConfig`], unless [`IronProxyConfig`] sets the proxy's own.
 struct ProxyPodScheduling<'a> {
     /// Operator annotations (e.g. `karpenter.sh/do-not-disrupt`) shared with
     /// the sandbox pod, so the proxy survives a node drain alongside the
@@ -1608,6 +1613,29 @@ struct ProxyPodScheduling<'a> {
     tolerations: &'a [k8s_openapi::api::core::v1::Toleration],
     runtime_class_name: Option<&'a str>,
     priority_class_name: Option<&'a str>,
+}
+
+impl<'a> ProxyPodScheduling<'a> {
+    /// The sandbox's node selector, tolerations and RuntimeClass, each
+    /// replaced by the proxy's own when [`IronProxyConfig`] sets it.
+    fn new(sandbox: &'a AgentSandboxConfig, iron_proxy: &'a IronProxyConfig) -> Self {
+        Self {
+            annotations: &sandbox.pod_annotations,
+            node_selector: iron_proxy
+                .node_selector
+                .as_ref()
+                .unwrap_or(&sandbox.node_selector),
+            tolerations: iron_proxy
+                .tolerations
+                .as_deref()
+                .unwrap_or(&sandbox.tolerations),
+            runtime_class_name: match &iron_proxy.runtime_class_name {
+                Some(own) => own.as_deref(),
+                None => sandbox.runtime_class_name.as_deref(),
+            },
+            priority_class_name: sandbox.priority_class_name.as_deref(),
+        }
+    }
 }
 
 fn build_iron_proxy_pod(
@@ -1662,9 +1690,9 @@ fn build_iron_proxy_pod(
             restart_policy: Some("OnFailure".to_owned()),
             containers: vec![iron_proxy_container(iron_proxy, resolved, sync)],
             volumes: Some(iron_proxy_volumes(iron_proxy)),
-            // Co-locate the per-sandbox proxy with its sandbox: it scales 1:1
-            // with sandboxes and processes untrusted traffic, so it must share
-            // the same node pool / RuntimeClass (e.g. gVisor) constraints.
+            // By default the per-sandbox proxy shares its sandbox's node pool
+            // and RuntimeClass (e.g. gVisor): it scales 1:1 with sandboxes and
+            // processes untrusted traffic. Operators may set the proxy's own.
             node_selector: (!scheduling.node_selector.is_empty())
                 .then(|| scheduling.node_selector.clone()),
             tolerations: (!scheduling.tolerations.is_empty())
@@ -2581,6 +2609,7 @@ fn unique_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::core::v1::Toleration;
 
     fn no_scheduling() -> ProxyPodScheduling<'static> {
         static EMPTY_SELECTOR: BTreeMap<String, String> = BTreeMap::new();
@@ -3061,8 +3090,6 @@ mod tests {
 
     #[test]
     fn iron_proxy_pod_inherits_node_steering() {
-        use k8s_openapi::api::core::v1::Toleration;
-
         let id = SandboxId::new("asbx-test");
         let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
         let resolved = resolved();
@@ -3142,6 +3169,115 @@ mod tests {
         };
         let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, no_scheduling());
         let pod_spec = pod.spec.unwrap();
+        assert!(pod_spec.node_selector.is_none());
+        assert!(pod_spec.tolerations.is_none());
+        assert!(pod_spec.runtime_class_name.is_none());
+    }
+
+    fn sandbox_with_placement() -> AgentSandboxConfig {
+        let mut config = AgentSandboxConfig::new("test", crate::test_iron_control_settings());
+        config.node_selector = BTreeMap::from([("pool".to_owned(), "sandbox".to_owned())]);
+        config.tolerations = vec![Toleration {
+            key: Some("example.com/sandbox".to_owned()),
+            operator: Some("Exists".to_owned()),
+            effect: Some("NoSchedule".to_owned()),
+            ..Default::default()
+        }];
+        config.runtime_class_name = Some("gvisor".to_owned());
+        config.priority_class_name = Some("sandbox-priority".to_owned());
+        config
+    }
+
+    fn proxy_pod_spec(sandbox: &AgentSandboxConfig, iron_proxy: &IronProxyConfig) -> PodSpec {
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        build_iron_proxy_pod(
+            &SandboxId::new("asbx-test"),
+            iron_proxy,
+            &resolved(),
+            &sync,
+            ProxyPodScheduling::new(sandbox, iron_proxy),
+        )
+        .spec
+        .unwrap()
+    }
+
+    #[test]
+    fn iron_proxy_pod_inherits_sandbox_placement_by_default() {
+        let sandbox = sandbox_with_placement();
+        let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+
+        let pod_spec = proxy_pod_spec(&sandbox, &iron_proxy);
+        assert_eq!(
+            pod_spec.node_selector.as_ref(),
+            Some(&sandbox.node_selector)
+        );
+        assert_eq!(pod_spec.tolerations.as_ref(), Some(&sandbox.tolerations));
+        assert_eq!(pod_spec.runtime_class_name.as_deref(), Some("gvisor"));
+        assert_eq!(
+            pod_spec.priority_class_name.as_deref(),
+            Some("sandbox-priority")
+        );
+    }
+
+    #[test]
+    fn iron_proxy_pod_uses_its_own_placement_when_set() {
+        let sandbox = sandbox_with_placement();
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let proxy_selector = BTreeMap::from([("pool".to_owned(), "proxy".to_owned())]);
+        let proxy_tolerations = vec![Toleration {
+            key: Some("example.com/proxy".to_owned()),
+            operator: Some("Exists".to_owned()),
+            effect: Some("NoSchedule".to_owned()),
+            ..Default::default()
+        }];
+        iron_proxy.node_selector = Some(proxy_selector.clone());
+        iron_proxy.tolerations = Some(proxy_tolerations.clone());
+        iron_proxy.runtime_class_name = Some(Some("runc".to_owned()));
+
+        let pod_spec = proxy_pod_spec(&sandbox, &iron_proxy);
+        assert_eq!(pod_spec.node_selector, Some(proxy_selector));
+        assert_eq!(pod_spec.tolerations, Some(proxy_tolerations));
+        assert_eq!(pod_spec.runtime_class_name.as_deref(), Some("runc"));
+        // Priority class is not part of the proxy's own placement.
+        assert_eq!(
+            pod_spec.priority_class_name.as_deref(),
+            Some("sandbox-priority")
+        );
+
+        // The sandbox pod keeps the sandbox's placement.
+        let sandbox_pod = crate::build_agent_sandbox(
+            &SandboxId::new("asbx-test"),
+            &centaur_sandbox_core::SandboxSpec::new("agent:test"),
+            &sandbox,
+        )
+        .unwrap();
+        let sandbox_spec = &sandbox_pod.spec.pod_template.spec;
+        assert_eq!(
+            sandbox_spec.node_selector.as_ref(),
+            Some(&sandbox.node_selector)
+        );
+        let sandbox_tolerations = sandbox_spec.tolerations.as_ref().unwrap();
+        assert_eq!(sandbox_tolerations.len(), 1);
+        assert_eq!(
+            sandbox_tolerations[0].key.as_deref(),
+            Some("example.com/sandbox")
+        );
+        assert_eq!(sandbox_spec.runtime_class_name.as_deref(), Some("gvisor"));
+    }
+
+    #[test]
+    fn iron_proxy_pod_placement_can_be_cleared() {
+        let sandbox = sandbox_with_placement();
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.node_selector = Some(BTreeMap::new());
+        iron_proxy.tolerations = Some(Vec::new());
+        iron_proxy.runtime_class_name = Some(None);
+
+        let pod_spec = proxy_pod_spec(&sandbox, &iron_proxy);
         assert!(pod_spec.node_selector.is_none());
         assert!(pod_spec.tolerations.is_none());
         assert!(pod_spec.runtime_class_name.is_none());

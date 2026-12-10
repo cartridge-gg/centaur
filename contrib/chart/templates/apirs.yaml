@@ -621,6 +621,21 @@ spec:
             - name: KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME
               value: {{ . | quote }}
 {{- end }}
+{{- /* Placement of the per-sandbox proxy pods of their own. A key left out
+of ironProxy (or null) inherits the sandbox's; a key set, even empty, replaces
+it (empty gives the proxies none). */}}
+{{- if and (not (kindIs "invalid" .Values.ironProxy.nodeSelector)) (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_NODE_SELECTOR")) }}
+            - name: KUBERNETES_IRON_PROXY_NODE_SELECTOR
+              value: {{ toJson .Values.ironProxy.nodeSelector | quote }}
+{{- end }}
+{{- if and (not (kindIs "invalid" .Values.ironProxy.tolerations)) (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_TOLERATIONS")) }}
+            - name: KUBERNETES_IRON_PROXY_TOLERATIONS
+              value: {{ toJson .Values.ironProxy.tolerations | quote }}
+{{- end }}
+{{- if and (not (kindIs "invalid" .Values.ironProxy.runtimeClassName)) (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME")) }}
+            - name: KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME
+              value: {{ .Values.ironProxy.runtimeClassName | quote }}
+{{- end }}
 {{- if and .Values.ironProxy.resources (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_RESOURCES")) }}
             - name: KUBERNETES_IRON_PROXY_RESOURCES
               value: {{ toJson .Values.ironProxy.resources | quote }}

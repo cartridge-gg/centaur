@@ -2,9 +2,10 @@
 # Render tests for the chart: external database, migrate Job, per-service
 # database Secrets and ServiceAccounts, database TLS and isolated sandboxes;
 # and a sandbox namespace of its own, secrets from mounted files, images by
-# digest, per-workload placement and the sandbox proxy switches. They render
-# the example values and check that each setting reaches the pods it is meant
-# for, and that the default render does not change. Needs only helm.
+# digest, per-workload placement, the sandbox proxy switches and the proxies'
+# own placement. They render the example values and check that each setting
+# reaches the pods it is meant for, and that the default render does not
+# change. Needs only helm.
 #
 #   contrib/chart/tests/render-test.sh            # check
 #   UPDATE_GOLDEN=1 contrib/chart/tests/render-test.sh   # rewrite the golden
@@ -474,6 +475,51 @@ render --set ironProxy.clusterDnsEgress=false --show-only templates/apirs.yaml >
 expect_env "$tmp/no-dns.yaml" KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS false
 render --set ironProxy.serviceAccountName=sandbox-proxy --show-only templates/apirs.yaml >"$tmp/proxy-sa.yaml"
 expect_env "$tmp/proxy-sa.yaml" KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME sandbox-proxy
+# Proxy placement of its own: unset inherits the sandbox's (no variable),
+# set replaces it, and an empty value is passed through to clear it.
+for name in KUBERNETES_IRON_PROXY_NODE_SELECTOR KUBERNETES_IRON_PROXY_TOLERATIONS \
+  KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME; do
+  expect_no_env "$tmp/default.yaml" "$name" "the default render"
+done
+cat >"$tmp/proxy-placement-values.yaml" <<'VALUES'
+ironProxy:
+  nodeSelector:
+    pool: proxy
+  tolerations:
+    - key: example.com/proxy
+      operator: Exists
+      effect: NoSchedule
+  runtimeClassName: runc
+VALUES
+render -f "$tmp/proxy-placement-values.yaml" --show-only templates/apirs.yaml >"$tmp/proxy-placement.yaml"
+# The exact rendered value line, JSON quoting included.
+expect_env_line() {
+  local file="$1" name="$2" want="$3"
+  grep -A1 -E "^ *- name: $name\$" "$file" | grep -qxF "              value: $want" \
+    && pass "$name is $want" || fail "$name is not $want in $file"
+}
+expect_env_line "$tmp/proxy-placement.yaml" KUBERNETES_IRON_PROXY_NODE_SELECTOR '"{\"pool\":\"proxy\"}"'
+expect_env_line "$tmp/proxy-placement.yaml" KUBERNETES_IRON_PROXY_TOLERATIONS \
+  '"[{\"effect\":\"NoSchedule\",\"key\":\"example.com/proxy\",\"operator\":\"Exists\"}]"'
+expect_env_line "$tmp/proxy-placement.yaml" KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME '"runc"'
+for name in SESSION_SANDBOX_NODE_SELECTOR SESSION_SANDBOX_TOLERATIONS SESSION_SANDBOX_RUNTIME_CLASS_NAME; do
+  expect_no_env "$tmp/proxy-placement.yaml" "$name" "proxy placement alone"
+done
+cat >"$tmp/proxy-placement-clear-values.yaml" <<'VALUES'
+sandbox:
+  nodeSelector:
+    pool: sandbox
+  runtimeClassName: gvisor
+ironProxy:
+  nodeSelector: {}
+  tolerations: []
+  runtimeClassName: ""
+VALUES
+render -f "$tmp/proxy-placement-clear-values.yaml" --show-only templates/apirs.yaml >"$tmp/proxy-placement-clear.yaml"
+expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_NODE_SELECTOR '"{}"'
+expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_TOLERATIONS '"[]"'
+expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME '""'
+expect_env "$tmp/proxy-placement-clear.yaml" SESSION_SANDBOX_RUNTIME_CLASS_NAME gvisor
 # The database route: on by default for both database kinds, and gone entirely
 # when switched off.
 grep -q 'name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR$' "$tmp/default.yaml" &&
@@ -560,7 +606,8 @@ args_rs="$chart_src/../../crates/centaur-api-server/src/args.rs"
 if [ -f "$args_rs" ]; then
   render --set sandbox.namespace=sandboxes --set companyContext.enabled=true \
     --set ironProxy.databaseRoute=false --set ironProxy.clusterDnsEgress=false \
-    --set ironProxy.serviceAccountName=sandbox-proxy --show-only templates/apirs.yaml >"$tmp/apirs-env.yaml" \
+    --set ironProxy.serviceAccountName=sandbox-proxy -f "$tmp/proxy-placement-values.yaml" \
+    --show-only templates/apirs.yaml >"$tmp/apirs-env.yaml" \
     || fail "the api-rs render for the argument check failed"
   seen=0 unread=""
   for name in $(grep -oE '^ *- name: KUBERNETES_[A-Z0-9_]+$' "$tmp/apirs-env.yaml" | awk '{print $3}' | sort -u); do
