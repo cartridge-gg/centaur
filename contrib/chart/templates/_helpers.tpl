@@ -717,7 +717,13 @@ url (the value), from (the values path it comes from, for messages).
 */ -}}
 {{- define "centaur.databaseUrlFileEnv" -}}
 {{- $url := required (printf "%s is required when secrets.source=files: the database URL without a password" .from) .url | toString -}}
-{{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@]*:[^/?#@]*@" $url -}}
+{{- /* A password can sit in the userinfo, in a `password` query parameter
+(a percent-encoded parameter name could spell one, so it is refused too), or
+in a keyword/value string. The value is never echoed in the message. */ -}}
+{{- if not (regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://" $url) -}}
+{{- fail (printf "%s is not a URL (scheme://user@host:port/database): with secrets.source=files a keyword/value connection string is not accepted, since it could carry a password" .from) -}}
+{{- end -}}
+{{- if or (regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@]*:[^/?#@]*@" $url) (regexMatch "(?i)[?&]password=" $url) (regexMatch "(?i)[?&][^=&#]*%[0-9a-f]{2}[^=&#]*=" $url) -}}
 {{- fail (printf "%s carries a password: with secrets.source=files the password is read from a file and the URL must not hold one" .from) -}}
 {{- end -}}
 - name: {{ .name }}

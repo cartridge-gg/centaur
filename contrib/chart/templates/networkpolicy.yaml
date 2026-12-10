@@ -8,6 +8,9 @@ peers on the other side of that boundary carry a namespace selector. Nothing
 below changes while sandboxes share the release namespace. */}}
 {{- $sandboxNamespaceSplit := include "centaur.sandboxNamespaceSplit" . }}
 {{- $databaseRoute := ne (toString .Values.ironProxy.databaseRoute) "false" }}
+{{- /* networkPolicy.workflowRunDatabaseEgress=false: workflow hosts get no
+direct route to the database. */}}
+{{- $workflowRunDatabase := ne (toString .Values.networkPolicy.workflowRunDatabaseEgress) "false" }}
 {{- /* Namespaces that hold pods labelled for observability egress. */}}
 {{- $observabilityNamespaces := list "" }}
 {{- if $sandboxNamespaceSplit }}
@@ -65,6 +68,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{- if $workflowRunDatabase }}
         # Python workflow-host sandboxes connect to Postgres directly via
         # DATABASE_URL (the host process, not its tool calls, which go through
         # the per-sandbox iron-proxy). api-rs labels them
@@ -73,6 +77,7 @@ spec:
             matchLabels:
               centaur.ai/component: workflow-run
 {{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
+{{- end }}
 {{- end }}
 {{- if .Values.slackbotv2.enabled }}
         - podSelector:
@@ -148,7 +153,9 @@ spec:
   policyTypes:
     - Egress
   egress:
+{{- if $workflowRunDatabase }}
     {{- include "centaur.postgresEgressFromSandbox" . | nindent 4 }}
+{{- end }}
     # Trusted workflow code may make direct outbound HTTPS calls (mirrors api-rs).
     - ports:
         - protocol: TCP
@@ -353,8 +360,10 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.ironProxy.service.proxyPort }}
+{{- if $databaseRoute }}
         - protocol: TCP
           port: {{ .Values.ironProxy.service.pgPort }}
+{{- end }}
         - protocol: TCP
           port: {{ .Values.ironProxy.service.managementPort }}
     # The workflow discovery service, which imports workflow modules for api-rs.

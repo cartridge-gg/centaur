@@ -19,6 +19,21 @@ release namespace when sandboxes run in a namespace of their own. */ -}}
 {{- $apiRsHost := include "centaur.serviceHost" (dict "root" . "name" $apiRsName) -}}
 {{- $companyContextHost := include "centaur.serviceHost" (dict "root" . "name" (include "centaur.componentName" (dict "root" . "component" "company-context"))) -}}
 {{- $databaseRoute := ne (toString .Values.ironProxy.databaseRoute) "false" -}}
+{{- /* The Secrets api-rs puts in every per-sandbox proxy pod's envFrom, which
+must exist in the namespace the proxies run in. While that is the release
+namespace they are the control plane's own (secretManager.existingSecretName
+and secrets.bootstrapSecretName), as before. In a sandbox namespace of their
+own the proxies get none unless ironProxy.envSecretName /
+ironProxy.bootstrapSecretName name Secrets that exist there: the control
+plane's env Secret is not in that namespace and must not be copied into it. */ -}}
+{{- $proxyEnvSecretName := .Values.ironProxy.envSecretName | default "" -}}
+{{- $proxyBootstrapSecretName := .Values.ironProxy.bootstrapSecretName | default "" -}}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $proxyEnvSecretName "what" "ironProxy.envSecretName") -}}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $proxyBootstrapSecretName "what" "ironProxy.bootstrapSecretName") -}}
+{{- if and (not $secretFiles) (not $sandboxNamespaceSplit) -}}
+{{- $proxyEnvSecretName = default (include "centaur.secretEnvName" .) $proxyEnvSecretName -}}
+{{- $proxyBootstrapSecretName = default (.Values.secrets.bootstrapSecretName | default "") $proxyBootstrapSecretName -}}
+{{- end -}}
 {{- $extraVolumes := .Values.apiRs.extraVolumes -}}
 {{- $extraVolumeMounts := .Values.apiRs.extraVolumeMounts -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
@@ -618,13 +633,13 @@ spec:
               value: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
             - name: KUBERNETES_FIREWALL_CA_KEY_SECRET_KEY
               value: {{ .Values.firewall.existingCaKeySecretKey | default "ca-key.pem" | quote }}
-{{- if not $secretFiles }}
+{{- with $proxyEnvSecretName }}
             - name: KUBERNETES_SECRET_ENV_NAME
-              value: {{ include "centaur.secretEnvName" . | quote }}
-{{- if .Values.secrets.bootstrapSecretName }}
-            - name: KUBERNETES_BOOTSTRAP_SECRET_NAME
-              value: {{ .Values.secrets.bootstrapSecretName | quote }}
+              value: {{ . | quote }}
 {{- end }}
+{{- with $proxyBootstrapSecretName }}
+            - name: KUBERNETES_BOOTSTRAP_SECRET_NAME
+              value: {{ . | quote }}
 {{- end }}
             # Lets the per-sandbox iron-proxy NetworkPolicies target this control
             # plane's pods (callback + postgres-listener access).
@@ -773,6 +788,7 @@ copies in source order (later roots shadow earlier ones). */}}
             - name: KUBERNETES_TOOLS_RUNNER_IMAGE_PULL_POLICY
               value: {{ default .Values.sandbox.image.pullPolicy .Values.toolServer.runnerImage.pullPolicy | quote }}
 {{- if and .Values.toolServer.githubToken.existingSecretName (not $toolsUseRepoCache) }}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" true "what" "toolServer.githubToken.existingSecretName (api-rs mounts that Secret into every sandbox pod; use a public tools repo, or the repo cache with its token file mounted)") }}
             - name: KUBERNETES_TOOLS_GITHUB_TOKEN_SECRET
               value: {{ .Values.toolServer.githubToken.existingSecretName | quote }}
             - name: KUBERNETES_TOOLS_GITHUB_TOKEN_SECRET_KEY

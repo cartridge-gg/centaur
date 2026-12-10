@@ -53,22 +53,57 @@ ironProxy:
     # a single listener (routing by database name); NetworkPolicies allow this
     # one port so callers can reach it.
     pgPort: 5432
+  # NEEDS AN api-rs THAT READS THEM. clusterDnsEgress, databaseRoute and
+  # serviceAccountName below (and the control-plane namespace that
+  # sandbox.namespace passes) reach api-rs as environment variables, and the
+  # per-sandbox proxy pods and NetworkPolicies are built by api-rs, not by this
+  # chart. An api-rs image that does not read the variable named at each value
+  # ignores it without an error and keeps the default behaviour. Check the
+  # image you deploy before relying on any of them.
+  #
   # Whether the per-sandbox NetworkPolicies api-rs writes allow DNS to
   # kube-system, for the sandbox and for its proxy. false omits the rule from
   # both, for clusters where a policy of your own grants DNS in the sandbox
   # namespace (for example to a node-local DNS cache, which a namespace
   # selector cannot match). Without either, a proxy cannot resolve upstreams.
+  # Takes effect only with an api-rs that reads
+  # KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS; otherwise the DNS rule stays.
   clusterDnsEgress: true
-  # Whether sandboxes get a Postgres route through their proxy. false gives
-  # the proxies no Postgres listener and no database egress at all (neither
-  # the core database below nor port 5432 on public addresses), hands sandboxes
-  # no DSN, and passes api-rs no externalDatabase / bundled Postgres address
-  # for them.
+  # Whether sandboxes get a Postgres route through their proxy. false is meant
+  # to give the proxies no Postgres listener and no database egress (neither
+  # the core database below nor port 5432 on public addresses) and to hand
+  # sandboxes no DSN. What the chart itself does for false: it passes api-rs no
+  # externalDatabase / bundled Postgres address for the proxies, keeps proxies
+  # out of the bundled Postgres's NetworkPolicy, and drops the proxies'
+  # Postgres port from api-rs's egress. The listener, the DSN and the
+  # per-sandbox policy's port 5432 to public addresses are api-rs's: they go
+  # only with an api-rs that reads KUBERNETES_IRON_PROXY_DATABASE_ROUTE, and
+  # stay otherwise.
+  # This switch is about the proxies only. Workflow hosts
+  # (centaur.ai/component=workflow-run) run in the sandbox namespace and
+  # connect to the database directly, not through a proxy: see
+  # networkPolicy.workflowRunDatabaseEgress.
   databaseRoute: true
   # ServiceAccount the per-sandbox proxy pods run as. It must already exist in
   # the sandbox namespace. Empty leaves the namespace default. The Kubernetes
-  # API token stays unmounted either way.
+  # API token stays unmounted either way. Takes effect only with an api-rs
+  # that reads KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME; otherwise proxies
+  # run as the namespace default.
   serviceAccountName: ""
+  # Secrets every per-sandbox proxy pod takes its environment from (a
+  # required envFrom, so a proxy does not start when one is missing), in the
+  # namespace the proxies run in. Empty, while sandboxes share the release
+  # namespace: secretManager.existingSecretName and secrets.bootstrapSecretName,
+  # as before. Empty, with sandbox.namespace set: none, because the control
+  # plane's env Secret is not in the sandbox namespace and holds what must not
+  # be copied there (signing and session secrets, database URLs). Name here
+  # Secrets you create in the sandbox namespace holding only what a proxy
+  # needs; with ironProxy.secretSource env or onepassword a proxy reads its
+  # credentials from this environment, so without them it has none.
+  # bootstrapSecretName is used by api-rs only for those two sources. Neither
+  # can be set with secrets.source=files.
+  envSecretName: ""
+  bootstrapSecretName: ""
   # CIDRs iron-proxy must never dial upstream, even when the host allowlist
   # matches. Block the default k3s pod range so upstreams must use Services;
   # Kubernetes NetworkPolicies restrict which Service backends are reachable.
@@ -278,11 +313,20 @@ secrets:
   # Not available in files mode, because they read a Kubernetes Secret: the
   # bundled Postgres (use an external database), repoCache.githubToken,
   # brain.trustReleaseCa, externalDatabase.tls.caSecretName (use
-  # caConfigMapName), and the whole-Secret envFrom that api-rs and slackbotv2
-  # otherwise get. Sandbox proxies still mount the firewall CA from the
-  # Secrets named under `firewall`, which must exist in the sandbox namespace;
+  # caConfigMapName), toolServer.githubToken.existingSecretName when the
+  # tools are cloned directly (api-rs would mount that Secret into every
+  # sandbox pod), ironProxy.envSecretName / bootstrapSecretName, and the
+  # whole-Secret envFrom that api-rs and slackbotv2 otherwise get. Sandbox
+  # proxies still mount the firewall CA from the Secrets named under
+  # `firewall`, which must exist in the sandbox namespace;
   # KUBERNETES_SECRET_ENV_NAME and the bootstrap Secret are not passed to
-  # api-rs, so proxies get no envFrom either.
+  # api-rs, so proxies get no envFrom either. A database URL must be
+  # scheme://user@host..., with no password in the userinfo or the query
+  # string; a keyword/value connection string is refused.
+  #
+  # Workflow hosts are handed api-rs's DATABASE_URL as a plain value by
+  # api-rs. In files mode that URL has no password and the host is given no
+  # password file, so workflow hosts cannot reach the database in this mode.
   source: kubernetes
   filesMountPath: /var/run/secrets/centaur
   # Variables a service treats as optional (api-rs's SLACK_BOT_TOKEN,
@@ -377,9 +421,33 @@ sandbox:
   #     rendered there, beside a default-deny for the namespace;
   #   - everything sandbox pods reference by name must exist there: the
   #     firewall CA Secrets, sandbox.serviceAccountName,
-  #     ironProxy.serviceAccountName, image pull Secrets, the PriorityClass's
-  #     quota. A repo cache on a PersistentVolumeClaim cannot be shared across
-  #     namespaces and is rejected.
+  #     ironProxy.serviceAccountName, image pull Secrets,
+  #     toolServer.githubToken.existingSecretName when tools are cloned
+  #     directly, the PriorityClass's quota. A repo cache on a
+  #     PersistentVolumeClaim cannot be shared across namespaces and is
+  #     rejected;
+  #   - the proxies' envFrom Secrets are NOT taken from the control plane:
+  #     api-rs is passed secretManager.existingSecretName and
+  #     secrets.bootstrapSecretName for the proxies only while they share the
+  #     release namespace. Here it is passed ironProxy.envSecretName and
+  #     ironProxy.bootstrapSecretName, or nothing when they are empty. Do not
+  #     copy the control plane's env Secret into this namespace.
+  #
+  # Takes effect only with an api-rs that reads
+  # KUBERNETES_CONTROL_PLANE_NAMESPACE. An api-rs that does not writes
+  # per-sandbox policies that look for api-rs, the console and proxy-sync in
+  # the sandbox namespace, where they are not: no proxy can sync and no
+  # sandbox works.
+  #
+  # What is still in this namespace besides sandboxes: workflow hosts
+  # (centaur.ai/component=workflow-run). api-rs writes its own DATABASE_URL
+  # into their pod spec as a plain value, so with secrets.source=kubernetes a
+  # database credential is readable by anything that can read pods in this
+  # namespace, and this chart's workflow-run NetworkPolicy, rendered here,
+  # lets any pod carrying that label reach the database on 5432 and any
+  # address on 443. networkPolicy.workflowRunDatabaseEgress=false removes the
+  # database rule (workflow hosts then cannot start); it does not remove the
+  # URL from the pod spec.
   namespace: ""
   image:
     repository: centaur-agent
@@ -1697,6 +1765,16 @@ networkPolicy:
   # the egress rule must allow it. Defaults to 6443 (k3s, kubeadm). Set to 443
   # on clusters whose API server endpoint already listens on 443.
   apiServerPort: 6443
+  # Whether workflow hosts (pods api-rs labels
+  # centaur.ai/component=workflow-run) may connect to the database directly.
+  # They run where sandboxes run and read DATABASE_URL themselves, so by
+  # default this chart's workflow-run policy allows them the database port and
+  # the bundled Postgres admits them. false omits both, leaving that policy
+  # only its HTTPS rule: nothing in the sandbox namespace is then allowed to
+  # the database by this chart (with ironProxy.databaseRoute=false as well),
+  # and workflow hosts fail to start, so use it where workflows are not run.
+  # ironProxy.databaseRoute does not change this rule.
+  workflowRunDatabaseEgress: true
   # Egress to an in-cluster OTLP trace collector (e.g. Laminar) in another
   # namespace. The policy selects only pods labeled
   # centaur.ai/observability-enabled=true, matching observabilityEgress. api-rs

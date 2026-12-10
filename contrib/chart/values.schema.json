@@ -125,6 +125,8 @@
         "clusterDnsEgress": { "type": "boolean" },
         "databaseRoute": { "type": "boolean" },
         "serviceAccountName": { "type": "string" },
+        "envSecretName": { "type": "string" },
+        "bootstrapSecretName": { "type": "string" },
         "secretTtl": { "type": "string" },
         "upstreamDenyCidrs": {
           "type": "array",
@@ -680,6 +682,7 @@
           "items": { "type": "string" }
         },
         "apiServerPort": { "type": "integer" },
+        "workflowRunDatabaseEgress": { "type": "boolean" },
         "otlpEgress": {
           "type": "object",
           "properties": {

@@ -442,6 +442,29 @@ check_peer "Postgres accepts proxies from the sandbox namespace" t-centaur-postg
 check_peer "Postgres accepts workflow hosts from the sandbox namespace" t-centaur-postgres "" 'centaur.ai/component: workflow-run' sandboxes
 policy_doc "$tmp/default.yaml" t-centaur-proxy-api-server "" | grep -q namespaceSelector \
   && fail "by default a proxy policy peer names a namespace" || pass "by default proxy policy peers stay in the release namespace"
+# The proxies' envFrom Secrets must exist where the proxies run. The control
+# plane's env Secret does not exist in a sandbox namespace of its own and is
+# never named for it; only Secrets the operator names for the proxies are.
+expect_env "$tmp/default.yaml" KUBERNETES_SECRET_ENV_NAME centaur-infra-env
+render --set secrets.bootstrapSecretName=boot --show-only templates/apirs.yaml >"$tmp/shared-boot.yaml"
+expect_env "$tmp/shared-boot.yaml" KUBERNETES_BOOTSTRAP_SECRET_NAME boot
+render --set sandbox.namespace=sandboxes --set secrets.bootstrapSecretName=boot --show-only templates/apirs.yaml >"$tmp/split-boot.yaml"
+expect_no_env "$tmp/split-boot.yaml" KUBERNETES_SECRET_ENV_NAME "a sandbox namespace, with no Secret named for the proxies,"
+expect_no_env "$tmp/split-boot.yaml" KUBERNETES_BOOTSTRAP_SECRET_NAME "a sandbox namespace, with no Secret named for the proxies,"
+grep -A2 '^          envFrom:$' "$tmp/split-boot.yaml" | grep -q 'name: centaur-infra-env$' \
+  && pass "api-rs itself keeps its env Secret with a sandbox namespace" \
+  || fail "api-rs lost its own env Secret with a sandbox namespace"
+# Nothing handed to api-rs for sandbox pods names a control-plane Secret.
+split_secret_names="$(grep -A1 -E '^ *- name: [A-Z0-9_]*(SECRET|SECRET_NAME|SECRET_ENV_NAME)$' "$tmp/split-boot.yaml" |
+  grep -E '^ *value: ' | grep -E 'centaur-infra-env|"boot"' || true)"
+[ -z "$split_secret_names" ] && pass "a sandbox namespace is handed no control-plane Secret name" \
+  || fail "a sandbox namespace is handed control-plane Secret names: $split_secret_names"
+render --set sandbox.namespace=sandboxes --set ironProxy.envSecretName=proxy-env \
+  --set ironProxy.bootstrapSecretName=proxy-boot --show-only templates/apirs.yaml >"$tmp/split-proxy-env.yaml"
+expect_env "$tmp/split-proxy-env.yaml" KUBERNETES_SECRET_ENV_NAME proxy-env
+expect_env "$tmp/split-proxy-env.yaml" KUBERNETES_BOOTSTRAP_SECRET_NAME proxy-boot
+render --set ironProxy.envSecretName=proxy-env --show-only templates/apirs.yaml >"$tmp/shared-proxy-env.yaml"
+expect_env "$tmp/shared-proxy-env.yaml" KUBERNETES_SECRET_ENV_NAME proxy-env
 expect_render_fail "a shared repo-cache claim with a sandbox namespace" 'cannot be mounted from another namespace' \
   --set sandbox.namespace=sandboxes --set repoCache.storage.type=persistentVolumeClaim
 expect_render_fail "a sandbox namespace that is not a DNS label" 'sandbox' --set sandbox.namespace=Not_A_Namespace
@@ -470,6 +493,51 @@ policy_doc "$tmp/no-db-route.yaml" t-centaur-postgres "" | grep -q 'centaur.ai/i
   || pass "databaseRoute=false keeps proxies out of the bundled Postgres"
 policy_doc "$tmp/default.yaml" t-centaur-postgres "" | grep -q 'centaur.ai/iron-proxy' \
   && pass "by default proxies may reach the bundled Postgres" || fail "the default Postgres policy lost the proxies"
+
+# The rule from api-rs to the proxies: the ports after the proxy peer.
+proxy_rule_ports() {
+  policy_doc "$1" t-centaur-api-rs-egress "" | awk '
+    /^    - to:/ { rule = "" ; hit = 0 }
+    /centaur.ai\/iron-proxy/ { hit = 1 }
+    hit && /port: / { printf "%s ", $2 }
+  '
+}
+[ "$(proxy_rule_ports "$tmp/default.yaml")" = "8080 5432 9092 " ] && [ "$(proxy_rule_ports "$tmp/no-db-route.yaml")" = "8080 9092 " ] \
+  && pass "databaseRoute=false drops the proxies' Postgres port from api-rs's egress" \
+  || fail "api-rs egress to proxies: '$(proxy_rule_ports "$tmp/default.yaml")' by default, '$(proxy_rule_ports "$tmp/no-db-route.yaml")' with databaseRoute=false"
+# Workflow hosts connect to the database directly, whatever databaseRoute
+# says; their rule has a switch of its own.
+for values in "" "$example_values"; do
+  label="${values:+external }database"
+  # (The example shares its repo cache on a claim, which a sandbox namespace rejects.)
+  render ${values:+-f "$values"} --set repoCache.enabled=false --set sandbox.namespace=sandboxes --set ironProxy.databaseRoute=false >"$tmp/wf-db.yaml"
+  policy_doc "$tmp/wf-db.yaml" t-centaur-workflow-run sandboxes | grep -q 'port: 5432$' \
+    && pass "by default workflow hosts keep their $label rule, with databaseRoute=false too" \
+    || fail "the workflow-run $label rule is gone by default"
+  render ${values:+-f "$values"} --set repoCache.enabled=false --set sandbox.namespace=sandboxes --set ironProxy.databaseRoute=false \
+    --set networkPolicy.workflowRunDatabaseEgress=false >"$tmp/wf-no-db.yaml"
+  policy_doc "$tmp/wf-no-db.yaml" t-centaur-workflow-run sandboxes | grep -q 'port: 443$' &&
+    ! policy_doc "$tmp/wf-no-db.yaml" t-centaur-workflow-run sandboxes | grep -qE 'port: 5432$|ipBlock|component: postgres' \
+    && pass "workflowRunDatabaseEgress=false leaves workflow hosts HTTPS and no $label rule" \
+    || fail "workflowRunDatabaseEgress=false keeps a $label rule for workflow hosts"
+  # No policy this chart renders in the sandbox namespace allows the database.
+  sandbox_db_rules="$(awk '
+    /^---/ { if (ns && db) print n; n = ""; ns = 0; db = 0; next }
+    /^  name: / && n == "" { n = $2 }
+    /^  namespace: "sandboxes"$/ { ns = 1 }
+    /port: 5432$/ { db = 1 }
+    END { if (ns && db) print n }
+  ' "$tmp/wf-no-db.yaml")"
+  [ -z "$sandbox_db_rules" ] && pass "with both switches off no sandbox-namespace policy allows the $label" \
+    || fail "sandbox-namespace policies still allow the $label: $sandbox_db_rules"
+done
+render --set sandbox.namespace=sandboxes --set networkPolicy.workflowRunDatabaseEgress=false >"$tmp/wf-no-db.yaml"
+policy_doc "$tmp/wf-no-db.yaml" t-centaur-postgres "" | grep -q 'workflow-run' \
+  && fail "workflowRunDatabaseEgress=false still lets workflow hosts into the bundled Postgres" \
+  || pass "workflowRunDatabaseEgress=false keeps workflow hosts out of the bundled Postgres"
+render --set networkPolicy.workflowRunDatabaseEgress=true >"$tmp/wf-explicit.yaml"
+cmp -s "$tmp/default.yaml" "$tmp/wf-explicit.yaml" && pass "workflowRunDatabaseEgress=true renders the default output" \
+  || fail "workflowRunDatabaseEgress=true changes the render"
 
 # --- The api-rs ServiceAccount ----------------------------------------------
 render --set apiRs.serviceAccount.create=false --set apiRs.serviceAccount.name=api --show-only templates/apirs.yaml >"$tmp/api-sa.yaml"
@@ -508,6 +576,15 @@ helm lint "$chart" -f "$example_values" -f "$isolated_values" >/dev/null && pass
 for forbidden in '^kind: Secret$' 'secretKeyRef' 'envFrom' 'secretRef' 'secretName:'; do
   grep -qE -- "$forbidden" "$tmp/iso.yaml" && fail "files mode renders $forbidden" || pass "files mode renders no $forbidden"
 done
+# A Secret can also reach a pod by name, through a variable api-rs reads and
+# turns into a volume or envFrom of the pods it creates. Only the firewall CA
+# Secrets, which the docs call out, are named in files mode.
+secret_name_envs="$(grep -oE '^ *- name: [A-Z0-9_]*(_SECRET|_SECRET_NAME|_SECRET_ENV_NAME)$' "$tmp/iso.yaml" | awk '{print $3}' | sort -u |
+  grep -vxE 'KUBERNETES_FIREWALL_CA_SECRET_NAME|KUBERNETES_FIREWALL_CA_KEY_SECRET_NAME' | tr '\n' ' ' || true)"
+[ -z "$secret_name_envs" ] && pass "files mode hands api-rs no Secret name but the firewall CA's" \
+  || fail "files mode hands api-rs Secret names: $secret_name_envs"
+[ "$(grep -cE '^ *- name: KUBERNETES_FIREWALL_CA(_KEY)?_SECRET_NAME$' "$tmp/iso.yaml")" = 2 ] \
+  && pass "the Secret-name check saw the firewall CA variables" || fail "the Secret-name check matched nothing"
 # Every image, in a pod or handed to api-rs for the pods it creates.
 not_pinned="$( { grep -E '^ *image: ' "$tmp/iso.yaml"; grep -A1 -E '^ *- name: [A-Z_]*_IMAGE$' "$tmp/iso.yaml" | grep 'value:'; } |
   grep -vE '@sha256:[0-9a-f]{64}"?$' || true)"
@@ -604,6 +681,24 @@ iso_fail() {
 }
 iso_fail "a database URL with a password, in files mode" 'apiRs.database.url carries a password' \
   --set 'apiRs.database.url=postgres://session:fake-password@db.example.internal:5432/app'
+iso_fail "a database URL with a password in its query, in files mode" 'apiRs.database.url carries a password' \
+  --set-string 'apiRs.database.url=postgres://session@db.example.internal:5432/app?password=fake-password'
+iso_fail "a database URL with user and password in its query, in files mode" 'apiRs.database.consoleUrl carries a password' \
+  --set-string 'apiRs.database.consoleUrl=postgres://db.example.internal/app?user=u&PassWord=fake-password'
+iso_fail "a database URL with an encoded query parameter name, in files mode" 'brain.databaseUrl.url carries a password' \
+  --set-string 'brain.databaseUrl.url=postgres://brain@db.example.internal/app?sslmode=require&pass%77ord=fake-password'
+iso_fail "a keyword/value connection string, in files mode" 'slackbotv2.database.url is not a URL' \
+  --set-string 'slackbotv2.database.url=host=db.example.internal user=u password=fake-password'
+grep -q 'fake-password' "$tmp/err" && fail "a rejected database URL is echoed in the error" \
+  || pass "a rejected database URL is not echoed in the error"
+iso --set-string 'apiRs.database.url=postgres://session@db.example.internal:5432/app?sslmode=verify-full&application_name=api' \
+  --show-only templates/apirs.yaml >"$tmp/iso-query.yaml" 2>"$tmp/err" \
+  && pass "a database URL with ordinary query parameters renders in files mode" \
+  || fail "a password-less URL with query parameters is rejected: $(cat "$tmp/err")"
+iso_fail "a tools token Secret for direct clones, in files mode" 'toolServer.githubToken.existingSecretName' \
+  --set repoCache.enabled=false --set toolServer.githubToken.existingSecretName=gh-tok
+iso_fail "a proxy env Secret, in files mode" 'ironProxy.envSecretName' --set ironProxy.envSecretName=proxy-env
+iso_fail "a proxy bootstrap Secret, in files mode" 'ironProxy.bootstrapSecretName' --set ironProxy.bootstrapSecretName=proxy-boot
 iso_fail "a missing database URL, in files mode" 'proxySync.database.consoleUrl is required' --set proxySync.database.consoleUrl=
 iso_fail "a database Secret, in files mode" 'apiRs.database.existingSecretName' --set apiRs.database.existingSecretName=db-api
 iso_fail "a migrate Secret, in files mode" 'migrations.job.database.existingSecretName' \
