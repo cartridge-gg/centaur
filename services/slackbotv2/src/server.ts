@@ -1,3 +1,6 @@
+// Must stay the first import: it puts secrets given as mounted files into the
+// environment before the modules below read it.
+import './load-secret-env'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'

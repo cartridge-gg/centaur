@@ -96,8 +96,29 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// What this service reads from mounted files: `X_FILE` beside each secret
+/// and a password file beside the database URL.
+const FILE_SECRETS: centaur_secret_env::Spec<'static> = centaur_secret_env::Spec {
+    secrets: &[
+        "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+        "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+        "CENTAUR_JWT_SIGNING_SECRET",
+        "PGPASSWORD",
+    ],
+    database_urls: &[centaur_secret_env::DatabaseUrl::new(
+        "IRON_CONTROL_DATABASE_URL",
+        "IRON_CONTROL_DATABASE_PASSWORD_FILE",
+    )],
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: the first statement of the process; no thread or runtime exists.
+    unsafe { centaur_secret_env::install(&FILE_SECRETS) }?;
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

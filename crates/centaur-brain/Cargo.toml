@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+centaur-secret-env = { path = "../centaur-secret-env" }
 clap.workspace = true
 futures-util.workspace = true
 harness-server = { path = "../harness-server" }

@@ -64,8 +64,36 @@ struct HttpState {
     metrics: PrometheusHandle,
 }
 
+/// What this service and its `migrate` read from mounted files: `X_FILE`
+/// beside each secret and a password file beside each database URL. A
+/// password file applies to the URL in the environment, not to one given as
+/// a flag.
+const FILE_SECRETS: centaur_secret_env::Spec<'static> = centaur_secret_env::Spec {
+    secrets: &[
+        "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+        "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+        "OPENAI_API_KEY",
+        "SLACK_BOT_TOKEN",
+        "CENTAUR_JWT_SIGNING_SECRET",
+        "PGPASSWORD",
+    ],
+    database_urls: &[
+        centaur_secret_env::DatabaseUrl::new("DATABASE_URL", "DATABASE_PASSWORD_FILE"),
+        centaur_secret_env::DatabaseUrl::new(
+            "IRON_CONTROL_DATABASE_URL",
+            "IRON_CONTROL_DATABASE_PASSWORD_FILE",
+        ),
+    ],
+};
+
+fn main() -> Result<()> {
+    // SAFETY: the first statement of the process; no thread or runtime exists.
+    unsafe { centaur_secret_env::install(&FILE_SECRETS) }?;
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

@@ -308,7 +308,8 @@ pub(crate) struct IronControlRuntime {
 struct ConsoleBootstrapArgs {
     #[arg(
         long = "console-initial-user-email",
-        env = "CENTAUR_CONSOLE_INITIAL_USER_EMAIL"
+        env = "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
+        hide_env_values = true
     )]
     initial_user_email: Option<String>,
     #[arg(
@@ -640,6 +641,7 @@ impl ToolGitSource {
 
 fn run_git(command: &mut Command, operation: &str) -> Result<(), ServerError> {
     command.env("GIT_TERMINAL_PROMPT", "0");
+    drop_secrets_from_child(command);
     let askpass = configure_git_askpass(command)?;
     let output = command.output()?;
     if let Some(path) = askpass {
@@ -654,6 +656,20 @@ fn run_git(command: &mut Command, operation: &str) -> Result<(), ServerError> {
         output.status,
         stderr.trim()
     )))
+}
+
+/// Removes the server's secrets and database URLs from a child's
+/// environment. git needs none of them: its token reaches it through the
+/// askpass script, which [`configure_git_askpass`] writes from this
+/// process's own environment.
+fn drop_secrets_from_child(command: &mut Command) {
+    let spec = centaur_secret_env::Spec {
+        secrets: SERVER_FILE_SECRETS,
+        database_urls: SERVER_FILE_DATABASE_URLS,
+    };
+    for name in centaur_secret_env::secret_vars(&spec, |name| env::var_os(name)) {
+        command.env_remove(name);
+    }
 }
 
 fn configure_git_askpass(command: &mut Command) -> Result<Option<PathBuf>, ServerError> {
@@ -857,18 +873,84 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// Secrets the server accepts from mounted files: `X_FILE` beside each.
+const SERVER_FILE_SECRETS: &[&str] = &[
+    "CENTAUR_JWT_SIGNING_SECRET",
+    "CENTAUR_APIRS_ADMIN_API_KEY",
+    "SLACKBOT_API_KEY",
+    "DISCORDBOT_API_KEY",
+    "GITHUBBOT_API_KEY",
+    "LINEARBOT_API_KEY",
+    "TEAMSBOT_API_KEY",
+    "SLACK_BOT_TOKEN",
+    "SLACK_BOT_TOKEN_OVERRIDE",
+    "CONSOLE_SESSION_SECRET",
+    "CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY",
+    "CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+    "CENTAUR_CONSOLE_GOOGLE_CLIENT_ID",
+    "CENTAUR_CONSOLE_GOOGLE_CLIENT_SECRET",
+    "CENTAUR_CONSOLE_SLACK_CLIENT_ID",
+    "CENTAUR_CONSOLE_SLACK_CLIENT_SECRET",
+    "CENTAUR_CONSOLE_SLACK_BOT_TOKEN",
+    "CENTAUR_CONSOLE_OKTA_CLIENT_ID",
+    "CENTAUR_CONSOLE_OKTA_CLIENT_SECRET",
+    "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
+    "CENTAUR_CONSOLE_INITIAL_USER_PASSWORD",
+    "CENTAUR_SSH_SEED",
+    "SESSION_PROVIDER_HEALTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GITHUB_TOKEN",
+    "PGPASSWORD",
+];
+
+/// Database URLs the server reads from the environment, each with the
+/// variable naming its password file.
+const SERVER_FILE_DATABASE_URLS: &[centaur_secret_env::DatabaseUrl] = &[
+    centaur_secret_env::DatabaseUrl::new("DATABASE_URL", "DATABASE_PASSWORD_FILE"),
+    centaur_secret_env::DatabaseUrl::new(
+        "IRON_CONTROL_DATABASE_URL",
+        "IRON_CONTROL_DATABASE_PASSWORD_FILE",
+    ),
+    centaur_secret_env::DatabaseUrl::new(
+        "WORKFLOW_HOST_DATABASE_URL",
+        "WORKFLOW_HOST_DATABASE_PASSWORD_FILE",
+    ),
+];
+
+/// What this command line reads from mounted files. The server takes its
+/// secrets and database URLs from the environment. `migrate` takes its URLs
+/// as flags, so it only reads `PGPASSWORD_FILE` here and applies the password
+/// files to the flags itself ([`MigrateArgs::database_urls`]).
+/// `install-agent-sandbox-crds` holds no secret.
+pub(crate) fn file_secrets() -> centaur_secret_env::Spec<'static> {
+    match env::args_os().nth(1) {
+        Some(command) if command == "migrate" => centaur_secret_env::Spec {
+            secrets: &["PGPASSWORD"],
+            database_urls: &[],
+        },
+        Some(command) if command == "install-agent-sandbox-crds" => {
+            centaur_secret_env::Spec::default()
+        }
+        _ => centaur_secret_env::Spec {
+            secrets: SERVER_FILE_SECRETS,
+            database_urls: SERVER_FILE_DATABASE_URLS,
+        },
+    }
+}
+
 // `centaur-api-server migrate` is parsed before, and independently of, the
-// server arguments, so it needs none of the server's configuration and reads
-// nothing from the environment.
+// server arguments, so it needs none of the server's configuration. Its URLs
+// are flags; from the environment it reads only where a password is mounted.
 #[derive(Debug, Parser)]
 #[command(
     bin_name = "centaur-api-server migrate",
     about = "Apply database migrations and exit without starting the server"
 )]
 pub(crate) struct MigrateArgs {
-    /// Postgres URL of the database to migrate. Leave the password out and
-    /// supply it through PGPASSWORD or a passfile (~/.pgpass) to keep it out of
-    /// the process list.
+    /// Postgres URL of the database to migrate. Leave the password out, to
+    /// keep it out of the process list, and supply it through a file named by
+    /// DATABASE_PASSWORD_FILE or PGPASSWORD_FILE, through PGPASSWORD, or
+    /// through a passfile (~/.pgpass).
     #[arg(long)]
     pub(crate) database_url: String,
     /// Keyword search backend to install: `paradedb` (requires the pg_search
@@ -877,12 +959,37 @@ pub(crate) struct MigrateArgs {
     #[arg(long, value_parser = TextSearchBackend::from_str)]
     pub(crate) text_search: TextSearchBackend,
     /// Postgres URL of the Console database to migrate as well. Omit it to
-    /// migrate only the session database and the workflow queues.
+    /// migrate only the session database and the workflow queues. Its
+    /// password file is named by IRON_CONTROL_DATABASE_PASSWORD_FILE.
     #[arg(long)]
     pub(crate) console_database_url: Option<String>,
 }
 
 impl MigrateArgs {
+    /// The session and Console URLs, each with the password from its
+    /// password file when one is named.
+    pub(crate) fn database_urls(
+        &self,
+    ) -> Result<(String, Option<String>), centaur_secret_env::Error> {
+        let session = centaur_secret_env::url_with_password_file(
+            &self.database_url,
+            "--database-url",
+            "DATABASE_PASSWORD_FILE",
+        )?;
+        let console = self
+            .console_database_url
+            .as_deref()
+            .map(|url| {
+                centaur_secret_env::url_with_password_file(
+                    url,
+                    "--console-database-url",
+                    "IRON_CONTROL_DATABASE_PASSWORD_FILE",
+                )
+            })
+            .transpose()?;
+        Ok((session, console))
+    }
+
     /// Parse `migrate` arguments when the command line starts with `migrate`.
     pub(crate) fn from_command_line() -> Option<Self> {
         if env::args_os().nth(1)? != "migrate" {
@@ -921,7 +1028,7 @@ impl InstallAgentSandboxCrdsArgs {
 
 #[derive(Debug, ClapArgs)]
 pub(crate) struct ServerArgs {
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: String,
     #[arg(long, env = "BIND_ADDR", default_value = "127.0.0.1:8080")]
     pub(crate) bind_addr: SocketAddr,
@@ -1131,7 +1238,8 @@ struct SandboxArgs {
     /// Bearer token for the health URLs.
     #[arg(
         long = "session-provider-health-token",
-        env = "SESSION_PROVIDER_HEALTH_TOKEN"
+        env = "SESSION_PROVIDER_HEALTH_TOKEN",
+        hide_env_values = true
     )]
     provider_health_token: Option<String>,
     #[arg(
@@ -3365,6 +3473,181 @@ mod tests {
                 "{missing:?} must fail without falling back to the environment"
             );
         }
+    }
+
+    #[test]
+    fn help_never_prints_the_value_of_a_secret() {
+        use clap::CommandFactory;
+
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            (
+                "DATABASE_URL",
+                "postgres://app:fake-db-pw@db.example/centaur",
+            ),
+            ("SESSION_PROVIDER_HEALTH_TOKEN", "fake-health-token"),
+            (
+                "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
+                "fake-operator@example.com",
+            ),
+        ]);
+        let mut command = Args::command();
+        let secret_names: Vec<&str> = SERVER_FILE_SECRETS
+            .iter()
+            .copied()
+            .chain(
+                SERVER_FILE_DATABASE_URLS
+                    .iter()
+                    .map(|database| database.url),
+            )
+            .collect();
+        let mut from_env = Vec::new();
+        for arg in command.get_arguments() {
+            let Some(name) = arg.get_env().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if secret_names.contains(&name) {
+                assert!(
+                    arg.is_hide_env_values_set(),
+                    "--{} would print the value of {name} in --help",
+                    arg.get_long().unwrap_or_default()
+                );
+                from_env.push(name);
+            }
+        }
+        for name in [
+            "DATABASE_URL",
+            "IRON_CONTROL_DATABASE_URL",
+            "SESSION_PROVIDER_HEALTH_TOKEN",
+        ] {
+            assert!(from_env.contains(&name), "{name} is no longer an argument");
+        }
+        let help = command.render_long_help().to_string();
+        assert!(help.contains("[env: DATABASE_URL]"), "{help}");
+        assert!(!help.contains("fake-"), "help prints a secret value");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_runs_without_the_servers_secrets() {
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            (
+                "DATABASE_URL",
+                "postgres://app:fake-db-pw@db.example/centaur",
+            ),
+            ("CENTAUR_JWT_SIGNING_SECRET", "fake-signing-secret"),
+            ("GITHUB_TOKEN", "fake-github-token"),
+            ("FAKE_HOOK_SECRET", "fake-hook-secret"),
+            (centaur_secret_env::EXTRA_VARS, "FAKE_HOOK_SECRET"),
+            ("FAKE_UNRELATED", "kept"),
+        ]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seen = dir.path().join("env");
+        // A stand-in for git that records the environment it was given.
+        run_git(
+            Command::new("sh").arg("-c").arg(r#"env > "$0""#).arg(&seen),
+            "record the child environment",
+        )
+        .expect("child runs");
+        let seen = fs::read_to_string(&seen).expect("recorded environment");
+        assert!(!seen.contains("fake-"), "a secret reached the child");
+        for name in SERVER_FILE_SECRETS
+            .iter()
+            .copied()
+            .chain(
+                SERVER_FILE_DATABASE_URLS
+                    .iter()
+                    .map(|database| database.url),
+            )
+            .chain(["FAKE_HOOK_SECRET"])
+        {
+            assert!(
+                !seen
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{name}="))),
+                "{name} reached the child"
+            );
+        }
+        assert!(seen.contains("FAKE_UNRELATED=kept"));
+        assert!(seen.contains("GIT_TERMINAL_PROMPT=0"));
+        // The token still reaches git, through the askpass script.
+        assert!(seen.contains("GIT_ASKPASS="));
+    }
+
+    #[test]
+    fn migrate_adds_the_password_files_to_its_flag_urls() {
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("password");
+        fs::write(&path, "fake-pw\n").expect("write password file");
+        let path: &'static str = Box::leak(
+            path.to_str()
+                .expect("utf-8 temp path")
+                .to_owned()
+                .into_boxed_str(),
+        );
+        let parse = |session: &str, console: &str| {
+            MigrateArgs::try_parse_from([
+                "migrate",
+                "--database-url",
+                session,
+                "--text-search",
+                "postgres",
+                "--console-database-url",
+                console,
+            ])
+            .expect("migrate flags parse")
+        };
+        let args = parse(
+            "postgres://migrator@db.example/centaur",
+            "postgres://migrator@db.example",
+        );
+
+        // Without password files the flags pass through untouched.
+        {
+            let _env = EnvGuard::set(&[]);
+            // SAFETY: ENV_LOCK is held.
+            unsafe {
+                env::remove_var("DATABASE_PASSWORD_FILE");
+                env::remove_var("IRON_CONTROL_DATABASE_PASSWORD_FILE");
+            }
+            assert_eq!(
+                args.database_urls().expect("urls"),
+                (
+                    "postgres://migrator@db.example/centaur".to_owned(),
+                    Some("postgres://migrator@db.example".to_owned())
+                )
+            );
+        }
+
+        let _env = EnvGuard::set(&[
+            ("DATABASE_PASSWORD_FILE", path),
+            ("IRON_CONTROL_DATABASE_PASSWORD_FILE", path),
+        ]);
+        assert_eq!(
+            args.database_urls().expect("urls"),
+            (
+                "postgres://migrator:fake-pw@db.example/centaur".to_owned(),
+                Some("postgres://migrator:fake-pw@db.example".to_owned())
+            )
+        );
+
+        // A password in the flag and a password file is a contradiction.
+        let error = parse(
+            "postgres://migrator:fake-other@db.example/centaur",
+            "postgres://migrator@db.example",
+        )
+        .database_urls()
+        .expect_err("a password in the URL and a password file");
+        assert_eq!(
+            error,
+            centaur_secret_env::Error::PasswordInUrl {
+                file_var: "DATABASE_PASSWORD_FILE".to_owned(),
+                url_var: "--database-url".to_owned(),
+            }
+        );
+        assert!(!error.to_string().contains("fake-"));
     }
 
     #[test]
