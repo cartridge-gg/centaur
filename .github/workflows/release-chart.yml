@@ -67,6 +67,9 @@ jobs:
       - name: Lint chart
         run: helm lint contrib/chart
 
+      - name: Render tests
+        run: contrib/chart/tests/render-test.sh
+
       # chart-version.yml bumps the version in its own PR, so chart changes
       # merged before that bump reuse an already-released version. Publish
       # only versions that have no release tag yet.

@@ -1,4 +1,6 @@
 {{- if .Values.linearbot.enabled }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -22,6 +24,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "linearbot") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "linearbot" "component" "linearbot") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -34,6 +39,9 @@ spec:
 {{- if .Values.linearbot.extraCaCertificates }}
             - name: NODE_EXTRA_CA_CERTS
               value: /etc/centaur/ca/extra-ca-certificates.pem
+{{- end }}
+{{- with (include "centaur.databaseTlsNodeEnv" (dict "root" $ "extraCa" .Values.linearbot.extraCaCertificates) | trim) }}
+{{ . | indent 12 }}
 {{- end }}
             - name: PORT
               value: "3001"
@@ -66,8 +74,7 @@ spec:
             - name: LINEARBOT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "linearbot" "url" "session") | indent 18 }}
             - name: LINEARBOT_USER_NAME
               value: {{ .Values.linearbot.userName | quote }}
 {{- with .Values.linearbot.reasoningEffort }}
@@ -105,15 +112,27 @@ spec:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.linearbot.resources | nindent 12 }}
-{{- if .Values.linearbot.extraCaCertificates }}
+{{- if or .Values.linearbot.extraCaCertificates $dbTlsMount }}
           volumeMounts:
+{{- with $dbTlsMount }}
+{{ . | indent 12 }}
+{{- end }}
+{{- if .Values.linearbot.extraCaCertificates }}
             - name: extra-ca-certificates
               mountPath: /etc/centaur/ca
               readOnly: true
+{{- end }}
       volumes:
+{{- with $dbTlsVolume }}
+{{ . | indent 8 }}
+{{- end }}
+{{- if .Values.linearbot.extraCaCertificates }}
         - name: extra-ca-certificates
           configMap:
             name: {{ include "centaur.componentName" (dict "root" . "component" "linearbot-ca") }}
+{{- end }}
+{{- end }}
+{{- if .Values.linearbot.extraCaCertificates }}
 ---
 apiVersion: v1
 kind: ConfigMap

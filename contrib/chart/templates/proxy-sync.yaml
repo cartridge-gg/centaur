@@ -1,4 +1,6 @@
 {{- $name := include "centaur.proxySyncName" . }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
 {{- $prefix := .Values.secretManager.envPrefix }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
@@ -45,6 +47,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "proxySync" "component" "proxy-sync") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -56,6 +61,7 @@ spec:
 {{ include "centaur.consoleDbWait" (dict
   "root" .
   "name" "wait-for-console-schema"
+  "key" "proxySync"
   "database" $console.database.name
   "query" "SELECT to_regclass('public.users') IS NOT NULL"
   "message" "waiting for the Console schema (api-rs)…") | nindent 8 }}
@@ -71,8 +77,7 @@ spec:
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ $secretEnv }}
-                  key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $prefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "proxySync" "url" "console") | indent 18 }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
             - name: IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY
@@ -107,6 +112,9 @@ spec:
             - name: CENTAUR_API_URL
               value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
 {{- end }}
+{{- with (include "centaur.databaseTlsEnv" $ | trim) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: RUST_LOG
               value: info
             - name: CENTAUR_SSH_TARGETS
@@ -126,6 +134,14 @@ spec:
 {{ toYaml .Values.proxySync.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- with $dbTlsMount }}
+          volumeMounts:
+{{ . | indent 12 }}
+{{- end }}
+{{- with $dbTlsVolume }}
+      volumes:
+{{ . | indent 8 }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1

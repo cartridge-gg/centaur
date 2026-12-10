@@ -3,6 +3,7 @@
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $mcpPublicUrl := default .Values.slackbotv2.mcpPublicUrl .Values.apiRs.mcpPublicUrl -}}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
+{{- $apiRsServiceAccountName := default $apiRsName (.Values.apiRs.serviceAccount | default dict).name -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
 {{- $repoCacheUsePvc := eq $repoCacheStorageType "persistentVolumeClaim" -}}
 {{- $repoCachePvcName := include "centaur.repoCachePvcName" . -}}
@@ -93,9 +94,13 @@ tool sources, which would import workflows from a tools-only overlay. */ -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $apiRsName }}
+  name: {{ $apiRsServiceAccountName }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
+{{- with (.Values.apiRs.serviceAccount | default dict).annotations }}
+  annotations:
+{{ toYaml . | indent 4 }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -143,7 +148,7 @@ metadata:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ $apiRsName }}
+    name: {{ $apiRsServiceAccountName }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -177,7 +182,7 @@ spec:
       priorityClassName: {{ . | quote }}
 {{- end }}
       automountServiceAccountToken: true
-      serviceAccountName: {{ $apiRsName }}
+      serviceAccountName: {{ $apiRsServiceAccountName }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -191,8 +196,7 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "apiRs" "url" "session") | indent 18 }}
             - name: CENTAUR_JWT_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:
@@ -305,7 +309,7 @@ spec:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sCENTAUR_CONSOLE_OKTA_CLIENT_SECRET" .Values.secretManager.envPrefix }}
 {{- end }}
-{{- if and (hasKey .Values.apiRs "migrateOnStart") (not .Values.apiRs.migrateOnStart) }}
+{{- if ne (include "centaur.migrateOnStart" (dict "root" . "key" "apiRs")) "true" }}
             # Migrations run as a separate step (`centaur-api-server migrate`);
             # api-rs only checks that the schemas are current and creates
             # nothing, so its database role needs no CREATE privilege.
@@ -351,6 +355,9 @@ spec:
             # from this Helm value. Manage it in Console Settings.
             - name: SLACKBOT_EXTERNAL_ORG_ALLOWLIST
               value: {{ . | quote }}
+{{- end }}
+{{- with (include "centaur.databaseTlsEnv" $ | trim) }}
+{{ . | indent 12 }}
 {{- end }}
             - name: RUST_LOG
               value: info
@@ -721,8 +728,7 @@ copies in source order (later roots shadow earlier ones). */}}
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_DATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "apiRs" "url" "console") | indent 18 }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
 {{- if and .Values.toolServer.enabled (not .Values.toolServer.repo) (eq (len $toolSources) 0) }}
@@ -821,14 +827,26 @@ copies in source order (later roots shadow earlier ones). */}}
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.apiRs.resources | nindent 12 }}
-{{- if $useOverlayRepoCache }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
+{{- if or $useOverlayRepoCache $dbTlsMount }}
           volumeMounts:
+{{- with $dbTlsMount }}
+{{ . | indent 12 }}
+{{- end }}
+{{- end }}
+{{- if $useOverlayRepoCache }}
             - name: repo-cache
               mountPath: {{ .Values.repoCache.hostPath | quote }}
               readOnly: true
 {{- end }}
-{{- if $useOverlayRepoCache }}
+{{- if or $useOverlayRepoCache $dbTlsVolume }}
       volumes:
+{{- with $dbTlsVolume }}
+{{ . | indent 8 }}
+{{- end }}
+{{- end }}
+{{- if $useOverlayRepoCache }}
         - name: repo-cache
 {{- if $repoCacheUsePvc }}
           persistentVolumeClaim:
