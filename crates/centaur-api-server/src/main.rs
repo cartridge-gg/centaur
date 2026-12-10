@@ -2,14 +2,14 @@ mod activity_summary;
 mod args;
 
 use centaur_api_server::{
-    ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    ApiAuthConfig, AppState, SchemaStartup, build_router_with_app_state,
+    partition_slack_external_team_ids, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::SessionRuntime;
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
-use centaur_workflows::WorkflowRuntime;
+use centaur_workflows::{QueueSetup, WorkflowRuntime};
 use clap::Parser;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -95,25 +95,45 @@ async fn main() -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Apply every schema change api-rs needs, as the step that runs before a
+/// server started with `API_RS_MIGRATE_ON_START=false`: the session
+/// migrations, the workflow queues, and the Console migrations when
+/// `--console-database-url` is given.
 async fn migrate(args: MigrateArgs) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.database_url).await?;
-    store.run_migrations(args.text_search).await?;
-    info!(text_search = %args.text_search, "database migrations applied");
+    let console = match args.console_database_url.as_deref() {
+        Some(url) => Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(url)
+                .await
+                .map_err(centaur_console_db::SetupError::from)?,
+        ),
+        None => None,
+    };
+    centaur_api_server::prepare_schemas(
+        SchemaStartup::Migrate { session: true },
+        &store,
+        args.text_search,
+        console.as_ref(),
+    )
+    .await?;
+    info!(
+        text_search = %args.text_search,
+        console = console.is_some(),
+        "database migrations applied"
+    );
     Ok(())
 }
 
-/// api-rs owns Console's schema: migrate it on every start, then create the
-/// initial operator on a database with no users. Both must finish before
-/// anything below registers principals in it. Unlike the session database,
-/// the Console migrates regardless of `RUN_MIGRATIONS`: its migrations need
-/// only the Console role, which owns its tables, and there is no other way to
-/// apply them.
+/// api-rs owns Console's schema and, unless told to only verify, migrates it
+/// on every start (`prepare_schemas`). Then it creates the initial operator on
+/// a database with no users. Both must finish before anything below registers
+/// principals in it.
 async fn prepare_console_db(args: &Args) -> Result<(), ServerError> {
     let Some(pool) = args.console_write_db() else {
         return Ok(());
     };
-    centaur_console_db::migrate(&pool).await?;
-    info!("Console database migrations applied");
     let Some(admin) = args.console_initial_admin() else {
         return Ok(());
     };
@@ -161,9 +181,19 @@ async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) 
 }
 
 async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), ServerError> {
+    let schema_startup = args.schema_startup()?;
     let store = PgSessionStore::connect(&args.server.database_url).await?;
-    if args.server.run_migrations {
-        store.run_migrations(args.server.text_search).await?;
+    let console_write_db = args.console_write_db();
+    centaur_api_server::prepare_schemas(
+        schema_startup,
+        &store,
+        args.server.text_search,
+        console_write_db.as_ref(),
+    )
+    .await?;
+    match schema_startup {
+        SchemaStartup::Migrate { .. } => info!("database schemas migrated on start"),
+        SchemaStartup::VerifyOnly => info!("database schemas verified current; nothing migrated"),
     }
     prepare_console_db(&args).await?;
     if let Some(raw) = args.server.legacy_slack_external_org_allowlist.as_deref() {
@@ -209,12 +239,14 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let workflow_host_sandbox = args
         .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal)
         .await?;
-    let workflows = WorkflowRuntime::new(
+    // `prepare_schemas` created or checked the queues already.
+    let workflows = WorkflowRuntime::new_with_queue_setup(
         store,
         runtime.clone(),
         workflow_host_sandbox,
         args.workflow_discovery_client()?,
         iron_control.workflow_principal_registrar,
+        QueueSetup::Verify,
     )
     .await?;
     // Console stores scheduled tasks; api-rs runs them.
@@ -309,6 +341,8 @@ pub(crate) enum ServerError {
     IronControlRegister(#[from] centaur_iron_control::RegisterError),
     #[error(transparent)]
     ConsoleSetup(#[from] centaur_console_db::SetupError),
+    #[error(transparent)]
+    SchemaStartup(#[from] centaur_api_server::SchemaStartupError),
     #[error(transparent)]
     Telemetry(#[from] centaur_telemetry::TelemetryError),
     #[error(transparent)]

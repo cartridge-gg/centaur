@@ -148,6 +148,61 @@ pub async fn migrate(
     Ok(())
 }
 
+/// Check, without changing anything, that every migration for `backend` and
+/// every configured extension migration is already applied.
+///
+/// For a service that starts against a database migrated by a separate step
+/// and connects as a role that may not create objects. Fails with
+/// [`SessionStoreError::SchemaNotCurrent`] when the schema is behind, so the
+/// service refuses to start instead of failing on its first query.
+pub async fn verify(
+    conn: &mut PgConnection,
+    backend: TextSearchBackend,
+) -> Result<(), SessionStoreError> {
+    ensure_text_search_backend(conn, backend).await?;
+    let tracked: bool = sqlx::query_scalar("select to_regclass('_sqlx_migrations') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !tracked {
+        return Err(SessionStoreError::SchemaNotCurrent(
+            "the session database has no migration history; run `centaur-api-server migrate` against it first"
+                .to_owned(),
+        ));
+    }
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as("select version, success, checksum from _sqlx_migrations")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut missing = Vec::new();
+    for migration in migration_list(backend) {
+        match applied
+            .iter()
+            .find(|(version, _, _)| *version == migration.version)
+        {
+            None => missing.push(migration.version),
+            Some((version, false, _)) => {
+                return Err(SessionStoreError::SchemaNotCurrent(format!(
+                    "session migration {version} is recorded as failed; repair it and rerun `centaur-api-server migrate`"
+                )));
+            }
+            Some((version, true, checksum)) if *checksum != *migration.checksum => {
+                return Err(SessionStoreError::SchemaNotCurrent(format!(
+                    "session migration {version} was applied with different contents than this build carries"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(first) = missing.first() {
+        return Err(SessionStoreError::SchemaNotCurrent(format!(
+            "the session database is missing {} migration(s), the first {first}; run `centaur-api-server migrate` before starting this version",
+            missing.len()
+        )));
+    }
+    let bundle = crate::extension_migrations::Bundle::from_env()?;
+    crate::extension_migrations::verify(conn, bundle.as_ref()).await
+}
+
 async fn ensure_text_search_backend(
     conn: &mut PgConnection,
     backend: TextSearchBackend,

@@ -51,6 +51,58 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Check, without changing anything, that every Console migration this build
+/// carries is applied.
+///
+/// For an api-rs that starts against a database migrated by a separate step
+/// and connects as a role that may not create objects. A database the retired
+/// Rails Console built but `migrate` never adopted counts as behind.
+pub async fn verify(pool: &PgPool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let tracked: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !tracked {
+        return Err(Error::Schema(
+            "the Console database has no migration history; run \
+             `centaur-api-server migrate --console-database-url ...` against it first"
+                .to_owned(),
+        ));
+    }
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut missing = Vec::new();
+    for migration in MIGRATOR.iter() {
+        match applied
+            .iter()
+            .find(|(version, _, _)| *version == migration.version)
+        {
+            None => missing.push(migration.version),
+            Some((version, false, _)) => {
+                return Err(Error::Schema(format!(
+                    "Console migration {version} is recorded as failed; repair it and rerun the migration"
+                )));
+            }
+            Some((version, true, checksum)) if *checksum != *migration.checksum => {
+                return Err(Error::Schema(format!(
+                    "Console migration {version} was applied with different contents than this build carries"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(first) = missing.first() {
+        return Err(Error::Schema(format!(
+            "the Console database is missing {} migration(s), the first {first}; \
+             run `centaur-api-server migrate --console-database-url ...` before starting this version",
+            missing.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Migration versions the baseline inherits from the retired Rails Console,
 /// read from the baseline's own `schema_migrations` insert so the two cannot
 /// disagree.

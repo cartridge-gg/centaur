@@ -305,8 +305,18 @@ spec:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sCENTAUR_CONSOLE_OKTA_CLIENT_SECRET" .Values.secretManager.envPrefix }}
 {{- end }}
+{{- if and (hasKey .Values.apiRs "migrateOnStart") (not .Values.apiRs.migrateOnStart) }}
+            # Migrations run as a separate step (`centaur-api-server migrate`);
+            # api-rs only checks that the schemas are current and creates
+            # nothing, so its database role needs no CREATE privilege.
+            - name: API_RS_MIGRATE_ON_START
+              value: "false"
+            - name: RUN_MIGRATIONS
+              value: "false"
+{{- else }}
             - name: RUN_MIGRATIONS
               value: {{ .Values.apiRs.runMigrations | quote }}
+{{- end }}
             # The initial Console admin, created when the Console database has no
             # operators. Operators create their API keys on the Console's API Keys
             # page; api-rs itself writes as the Console system user.
