@@ -116,6 +116,26 @@ pub struct IronProxyConfig {
     pub database_pod_labels: BTreeMap<String, String>,
     pub database_namespace: Option<String>,
     pub database_port: u16,
+    /// Whether sandboxes get a Postgres route through their proxy. `false`
+    /// leaves the proxy without a Postgres listener, hands the sandbox no
+    /// DSN, and drops every database rule from the proxy's egress policy:
+    /// the core database (`database_cidrs`, `database_pod_labels`) and port
+    /// 5432 on public upstreams.
+    pub database_route: bool,
+    /// Whether the per-sandbox policies allow DNS to `kube-system`. `false`
+    /// omits the rule from both the sandbox and the proxy policy, for
+    /// clusters where a namespace-wide policy grants DNS instead (for
+    /// example to a node-local cache, which a namespace selector cannot
+    /// match). Without either, the proxy cannot resolve its upstreams.
+    pub cluster_dns_egress: bool,
+    /// Namespace of the control-plane pods (api, console, proxy-sync,
+    /// company-context, 1Password Connect) when sandboxes run in a namespace
+    /// of their own. Per-sandbox policies then select those peers with a
+    /// namespace selector. Unset means they share the sandbox namespace.
+    pub control_plane_namespace: Option<String>,
+    /// ServiceAccount the proxy pods run as. Unset leaves the namespace
+    /// default. `automountServiceAccountToken` stays `false` either way.
+    pub service_account_name: Option<String>,
     pub op_connect_app_name: String,
     pub op_connect_port: u16,
     pub api_pod_labels: BTreeMap<String, String>,
@@ -151,6 +171,10 @@ impl IronProxyConfig {
             database_pod_labels: BTreeMap::new(),
             database_namespace: None,
             database_port: 5432,
+            database_route: true,
+            cluster_dns_egress: true,
+            control_plane_namespace: None,
+            service_account_name: None,
             op_connect_app_name: "onepassword-connect".to_owned(),
             op_connect_port: 8080,
             api_pod_labels: BTreeMap::from([(
@@ -173,6 +197,43 @@ impl IronProxyConfig {
             resources: None,
         }
     }
+}
+
+impl IronProxyConfig {
+    /// Namespace the control-plane pods run in, given the sandbox namespace.
+    fn control_plane_namespace_or<'a>(&'a self, sandbox_namespace: &'a str) -> &'a str {
+        self.control_plane_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|namespace| !namespace.is_empty())
+            .unwrap_or(sandbox_namespace)
+    }
+
+    /// Peer for control-plane pods with `labels`: in the sandbox namespace
+    /// unless `control_plane_namespace` names another one.
+    fn control_plane_pod_peer(&self, labels: BTreeMap<String, String>) -> NetworkPolicyPeer {
+        match self
+            .control_plane_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|namespace| !namespace.is_empty())
+        {
+            Some(namespace) => namespace_pod_peer(namespace, labels),
+            None => pod_peer(labels),
+        }
+    }
+}
+
+/// The Postgres listener a new proxy gets: none without a proxy, and none
+/// when the database route is off.
+fn new_resolved_pg(iron_proxy: Option<&IronProxyConfig>) -> Option<ResolvedPg> {
+    iron_proxy.filter(|config| config.database_route)?;
+    Some(ResolvedPg {
+        listen: format!("0.0.0.0:{PG_LISTENER_PORT}"),
+        port: PG_LISTENER_PORT,
+        user: format!("pg-user-{}", uuid::Uuid::new_v4().simple()),
+        password: format!("pg-{}", uuid::Uuid::new_v4().simple()),
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,13 +370,7 @@ impl AgentSandboxBackend {
     /// credential/role backs that database for the currently assigned
     /// principal.
     fn resolved_pg(&self) -> Option<ResolvedPg> {
-        self.config.iron_proxy.as_ref()?;
-        Some(ResolvedPg {
-            listen: format!("0.0.0.0:{PG_LISTENER_PORT}"),
-            port: PG_LISTENER_PORT,
-            user: format!("pg-user-{}", uuid::Uuid::new_v4().simple()),
-            password: format!("pg-{}", uuid::Uuid::new_v4().simple()),
-        })
+        new_resolved_pg(self.config.iron_proxy.as_ref())
     }
 
     /// Resolve the proxy for a resume, where only the sandbox id is known.
@@ -423,21 +478,22 @@ impl AgentSandboxBackend {
             )
             .await
             .map_err(|err| map_kube_error("create iron-proxy service", err))?;
+        let control_plane_namespace = iron_proxy.control_plane_namespace_or(&self.config.namespace);
         let control_target = control_plane_egress_target(
             &resolved.console_url,
-            &self.config.namespace,
+            control_plane_namespace,
             iron_proxy.control_plane_pod_labels.clone(),
         );
         let proxy_sync_target = control_plane_egress_target(
             &sync.control_url,
-            &self.config.namespace,
+            control_plane_namespace,
             iron_proxy.proxy_sync_pod_labels.clone(),
         );
         let mut control_targets = vec![control_target, proxy_sync_target];
         if let Some(url) = &iron_proxy.company_context_url {
             control_targets.push(control_plane_egress_target(
                 url,
-                &self.config.namespace,
+                control_plane_namespace,
                 iron_proxy.company_context_pod_labels.clone(),
             ));
         }
@@ -1590,6 +1646,12 @@ fn build_iron_proxy_pod(
         ),
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
+            service_account_name: iron_proxy
+                .service_account_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
             // OnFailure so a crashed/OOM-killed proxy container is restarted
             // in place (same pod IP, Service keeps routing) instead of leaving
             // the pod Failed and the sandbox with no egress for the rest of
@@ -1866,13 +1928,13 @@ fn build_iron_proxy_network_policies(
     // whether or not it has observability.
     let proxy_labels = iron_proxy_labels(id, false);
     let sandbox_to_proxy_ports = sandbox_to_proxy_ports(resolved);
-    let sandbox_egress = vec![
-        egress_to(
-            vec![pod_peer(proxy_labels.clone())],
-            sandbox_to_proxy_ports.clone(),
-        ),
-        dns_egress_rule(),
-    ];
+    let mut sandbox_egress = vec![egress_to(
+        vec![pod_peer(proxy_labels.clone())],
+        sandbox_to_proxy_ports.clone(),
+    )];
+    if iron_proxy.cluster_dns_egress {
+        sandbox_egress.push(dns_egress_rule());
+    }
     vec![
         NetworkPolicy {
             metadata: object_meta(
@@ -1899,7 +1961,9 @@ fn build_iron_proxy_network_policies(
                     // api-rs -> proxy management API, for the claim-time
                     // principal barrier (POST /v1/sync + GET /v1/status).
                     NetworkPolicyIngressRule {
-                        from: Some(vec![pod_peer(iron_proxy.api_pod_labels.clone())]),
+                        from: Some(vec![
+                            iron_proxy.control_plane_pod_peer(iron_proxy.api_pod_labels.clone()),
+                        ]),
                         ports: Some(vec![network_port(PROXY_MANAGEMENT_PORT)]),
                     },
                 ]),
@@ -1933,8 +1997,14 @@ fn proxy_egress_rules(
 ) -> Vec<NetworkPolicyEgressRule> {
     // Console and proxy-sync can use different pods and ports. Allow both
     // explicitly; public upstream rules exclude private/cluster CIDRs.
-    let upstream_ports = vec![network_port(443), network_port(5432)];
-    let mut rules = vec![dns_egress_rule()];
+    let mut upstream_ports = vec![network_port(443)];
+    if iron_proxy.database_route {
+        upstream_ports.push(network_port(5432));
+    }
+    let mut rules = Vec::new();
+    if iron_proxy.cluster_dns_egress {
+        rules.push(dns_egress_rule());
+    }
     for target in control_targets {
         rules.push(egress_to(
             vec![target.peer.clone()],
@@ -1942,7 +2012,7 @@ fn proxy_egress_rules(
         ));
     }
     rules.push(egress_to(vec![public_ipv4_peer()], upstream_ports));
-    if !iron_proxy.database_cidrs.is_empty() {
+    if iron_proxy.database_route && !iron_proxy.database_cidrs.is_empty() {
         rules.push(egress_to(
             iron_proxy
                 .database_cidrs
@@ -1952,7 +2022,7 @@ fn proxy_egress_rules(
             vec![network_port(iron_proxy.database_port)],
         ));
     }
-    if !iron_proxy.database_pod_labels.is_empty() {
+    if iron_proxy.database_route && !iron_proxy.database_pod_labels.is_empty() {
         let labels = iron_proxy.database_pod_labels.clone();
         let peer = match iron_proxy.database_namespace.as_deref() {
             Some(namespace) => namespace_pod_peer(namespace, labels),
@@ -1968,7 +2038,7 @@ fn proxy_egress_rules(
         SourceKind::OnePasswordConnect
     ) {
         rules.push(egress_to(
-            vec![pod_peer(BTreeMap::from([(
+            vec![iron_proxy.control_plane_pod_peer(BTreeMap::from([(
                 "app".to_owned(),
                 iron_proxy.op_connect_app_name.clone(),
             )]))],
@@ -1983,7 +2053,7 @@ fn observability_egress_rules(
     otlp_egress: Option<&OtlpEgressTarget>,
 ) -> Vec<NetworkPolicyEgressRule> {
     let mut rules = vec![egress_to(
-        vec![pod_peer(iron_proxy.api_pod_labels.clone())],
+        vec![iron_proxy.control_plane_pod_peer(iron_proxy.api_pod_labels.clone())],
         vec![network_port(8000), network_port(8080)],
     )];
     if let Some(target) = otlp_egress {
@@ -3829,5 +3899,310 @@ mod tests {
             now,
             Duration::from_secs(800),
         ));
+    }
+
+    fn policies_for(iron_proxy: &IronProxyConfig) -> Vec<NetworkPolicy> {
+        let mut with_pg = resolved();
+        with_pg.pg = new_resolved_pg(Some(iron_proxy));
+        build_iron_proxy_network_policies(
+            &SandboxId::new("asbx-test"),
+            &with_pg,
+            iron_proxy,
+            &[control_target()],
+            None,
+        )
+    }
+
+    fn egress_of(policy: &NetworkPolicy) -> Vec<NetworkPolicyEgressRule> {
+        policy.spec.clone().unwrap().egress.unwrap_or_default()
+    }
+
+    fn allows_cluster_dns(rules: &[NetworkPolicyEgressRule]) -> bool {
+        rules
+            .iter()
+            .any(|rule| rule_allows_namespace_port(rule, "kube-system", 53))
+    }
+
+    #[test]
+    fn per_sandbox_policies_allow_cluster_dns_unless_switched_off() {
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let policies = policies_for(&iron_proxy);
+        assert!(allows_cluster_dns(&egress_of(&policies[0])));
+        assert!(allows_cluster_dns(&egress_of(&policies[1])));
+
+        iron_proxy.cluster_dns_egress = false;
+        let policies = policies_for(&iron_proxy);
+        let sandbox_egress = egress_of(&policies[0]);
+        let proxy_egress = egress_of(&policies[1]);
+        assert!(!allows_cluster_dns(&sandbox_egress));
+        assert!(!allows_cluster_dns(&proxy_egress));
+        // No rule names port 53 at all, and everything else is still there.
+        for rule in sandbox_egress.iter().chain(&proxy_egress) {
+            assert!(
+                !rule
+                    .ports
+                    .iter()
+                    .flatten()
+                    .any(|port| port.port == Some(IntOrString::Int(53)))
+            );
+        }
+        assert_eq!(sandbox_egress.len(), 1);
+        assert!(
+            proxy_egress
+                .iter()
+                .any(|rule| rule_allows_namespace_port(rule, "centaur", 3000))
+        );
+        assert!(
+            proxy_egress
+                .iter()
+                .any(|rule| rule_allows_public_port(rule, 443))
+        );
+    }
+
+    #[test]
+    fn database_route_off_leaves_no_listener_port_or_egress_rule() {
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.database_cidrs = vec!["10.0.32.0/20".to_owned()];
+        iron_proxy.database_pod_labels =
+            BTreeMap::from([("cnpg.io/cluster".to_owned(), "core-db".to_owned())]);
+        iron_proxy.database_namespace = Some("databases".to_owned());
+        let names_port_5432 = |rules: &[NetworkPolicyEgressRule]| {
+            rules.iter().any(|rule| {
+                rule.ports
+                    .iter()
+                    .flatten()
+                    .any(|port| port.port == Some(IntOrString::Int(5432)))
+            })
+        };
+
+        // On (the default): a listener, and the proxy may reach the database.
+        assert!(new_resolved_pg(Some(&iron_proxy)).is_some());
+        let policies = policies_for(&iron_proxy);
+        assert!(names_port_5432(&egress_of(&policies[0])));
+        assert!(names_port_5432(&egress_of(&policies[1])));
+        assert!(
+            egress_of(&policies[1])
+                .iter()
+                .any(|rule| rule_allows_public_port(rule, 5432))
+        );
+
+        iron_proxy.database_route = false;
+        assert_eq!(new_resolved_pg(Some(&iron_proxy)), None);
+        let policies = policies_for(&iron_proxy);
+        let proxy_egress = egress_of(&policies[1]);
+        assert!(!names_port_5432(&egress_of(&policies[0])));
+        assert!(!names_port_5432(&proxy_egress));
+        assert!(!proxy_egress.iter().any(|rule| {
+            rule.to.iter().flatten().any(|peer| {
+                peer.ip_block
+                    .as_ref()
+                    .is_some_and(|block| block.cidr == "10.0.32.0/20")
+            })
+        }));
+        assert!(!proxy_egress.iter().any(|rule| rule_allows_namespace_port(
+            rule,
+            "databases",
+            5432
+        )));
+        // The sandbox may not reach a Postgres port on the proxy either.
+        let ingress = policies[1].spec.clone().unwrap().ingress.unwrap();
+        assert!(!ingress.iter().any(|rule| {
+            rule.ports
+                .iter()
+                .flatten()
+                .any(|port| port.port == Some(IntOrString::Int(5432)))
+        }));
+        // HTTPS upstreams are untouched.
+        assert!(
+            proxy_egress
+                .iter()
+                .any(|rule| rule_allows_public_port(rule, 443))
+        );
+
+        // The pod, its Service and the sandbox env carry no Postgres listener.
+        let mut resolved = resolved();
+        resolved.pg = new_resolved_pg(Some(&iron_proxy));
+        let service = build_iron_proxy_service(&SandboxId::new("asbx-test"), &resolved);
+        assert!(
+            !service
+                .spec
+                .unwrap()
+                .ports
+                .unwrap()
+                .iter()
+                .any(|port| port.name.as_deref() == Some("pg"))
+        );
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        let env = iron_proxy_env_vars(&iron_proxy, &resolved, &sync);
+        assert!(!env.iter().any(|var| var.name.starts_with("IRON_PROXY_PG_")));
+    }
+
+    #[test]
+    fn no_listener_without_a_proxy() {
+        assert_eq!(new_resolved_pg(None), None);
+    }
+
+    #[test]
+    fn control_plane_peers_stay_in_the_sandbox_namespace_by_default() {
+        let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        assert_eq!(
+            iron_proxy.control_plane_namespace_or("sandboxes"),
+            "sandboxes"
+        );
+        let policies = policies_for(&iron_proxy);
+        let ingress = policies[1].spec.clone().unwrap().ingress.unwrap();
+        assert_eq!(
+            ingress[1].from.as_deref(),
+            Some(&[pod_peer(iron_proxy.api_pod_labels.clone())][..])
+        );
+        assert_eq!(
+            egress_of(&policies[2])[0].to.as_deref(),
+            Some(&[pod_peer(iron_proxy.api_pod_labels.clone())][..])
+        );
+    }
+
+    #[test]
+    fn control_plane_peers_are_selected_by_namespace_when_it_differs() {
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.control_plane_namespace = Some("control".to_owned());
+        iron_proxy.source_policy.kind = SourceKind::OnePasswordConnect;
+        assert_eq!(
+            iron_proxy.control_plane_namespace_or("sandboxes"),
+            "control"
+        );
+
+        // The targets the backend builds for console, proxy-sync and
+        // company-context name the control-plane namespace.
+        let target = control_plane_egress_target(
+            "http://console.control.svc:3000",
+            iron_proxy.control_plane_namespace_or("sandboxes"),
+            iron_proxy.control_plane_pod_labels.clone(),
+        );
+        assert_eq!(peer_namespace(control_peer(&target)), Some("control"));
+        assert_eq!(target.port, 3000);
+
+        let policies = build_iron_proxy_network_policies(
+            &SandboxId::new("asbx-test"),
+            &resolved(),
+            &iron_proxy,
+            std::slice::from_ref(&target),
+            None,
+        );
+        // api -> proxy management port.
+        let ingress = policies[1].spec.clone().unwrap().ingress.unwrap();
+        assert_eq!(
+            ingress[1].from.as_deref(),
+            Some(
+                &[namespace_pod_peer(
+                    "control",
+                    iron_proxy.api_pod_labels.clone()
+                )][..]
+            )
+        );
+        // The sandbox itself is still matched in its own namespace.
+        assert_eq!(
+            ingress[0].from.as_deref(),
+            Some(&[pod_peer(sandbox_labels(&SandboxId::new("asbx-test")))][..])
+        );
+        // proxy -> console, 1Password Connect and (with observability) api.
+        let proxy_egress = egress_of(&policies[1]);
+        assert!(
+            proxy_egress
+                .iter()
+                .any(|rule| rule_allows_namespace_port(rule, "control", 3000))
+        );
+        assert!(!proxy_egress.iter().any(|rule| rule_allows_namespace_port(
+            rule,
+            "sandboxes",
+            3000
+        )));
+        let connect = namespace_pod_peer(
+            "control",
+            BTreeMap::from([("app".to_owned(), iron_proxy.op_connect_app_name.clone())]),
+        );
+        assert!(
+            proxy_egress
+                .iter()
+                .any(|rule| rule.to.as_deref() == Some(std::slice::from_ref(&connect)))
+        );
+        assert_eq!(
+            egress_of(&policies[2])[0].to.as_deref(),
+            Some(
+                &[namespace_pod_peer(
+                    "control",
+                    iron_proxy.api_pod_labels.clone()
+                )][..]
+            )
+        );
+        // Every peer that selects control-plane pods carries the namespace.
+        for policy in &policies {
+            let spec = policy.spec.clone().unwrap();
+            let peers = spec
+                .egress
+                .into_iter()
+                .flatten()
+                .flat_map(|rule| rule.to.unwrap_or_default())
+                .chain(
+                    spec.ingress
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|rule| rule.from.unwrap_or_default()),
+                );
+            for peer in peers {
+                let selects_sandbox_or_proxy = peer
+                    .pod_selector
+                    .as_ref()
+                    .and_then(|selector| selector.match_labels.as_ref())
+                    .is_some_and(|labels| labels.contains_key(SANDBOX_ID_LABEL));
+                if peer.pod_selector.is_some() && !selects_sandbox_or_proxy {
+                    assert_eq!(peer_namespace(&peer), Some("control"), "{peer:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_control_plane_namespace_means_the_sandbox_namespace() {
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.control_plane_namespace = Some("  ".to_owned());
+        assert_eq!(
+            iron_proxy.control_plane_namespace_or("sandboxes"),
+            "sandboxes"
+        );
+        assert_eq!(
+            iron_proxy.control_plane_pod_peer(iron_proxy.api_pod_labels.clone()),
+            pod_peer(iron_proxy.api_pod_labels.clone())
+        );
+    }
+
+    #[test]
+    fn iron_proxy_pod_runs_as_the_configured_service_account() {
+        let id = SandboxId::new("asbx-test");
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let spec = |iron_proxy: &IronProxyConfig| {
+            build_iron_proxy_pod(&id, iron_proxy, &resolved(), &sync, no_scheduling())
+                .spec
+                .unwrap()
+        };
+
+        // Unset, and blank, leave the namespace default.
+        assert_eq!(spec(&iron_proxy).service_account_name, None);
+        iron_proxy.service_account_name = Some(" ".to_owned());
+        assert_eq!(spec(&iron_proxy).service_account_name, None);
+
+        iron_proxy.service_account_name = Some("sandbox-proxy".to_owned());
+        let pod = spec(&iron_proxy);
+        assert_eq!(pod.service_account_name.as_deref(), Some("sandbox-proxy"));
+        // The account's token is still not mounted.
+        assert_eq!(pod.automount_service_account_token, Some(false));
     }
 }

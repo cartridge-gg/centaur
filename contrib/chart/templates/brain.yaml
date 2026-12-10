@@ -4,6 +4,12 @@
 {{- $name := include "centaur.componentName" (dict "root" . "component" "brain") }}
 {{- $brain := .Values.brain }}
 {{- $databaseUrl := $brain.databaseUrl }}
+{{- $secretFiles := include "centaur.secretFiles" . }}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $brain.trustReleaseCa "what" "brain.trustReleaseCa (mount the CA with brain.extraVolumes and set SSL_CERT_DIR in brain.extraEnv)") }}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $databaseUrl.existingSecretName "what" "brain.databaseUrl.existingSecretName (use brain.databaseUrl.url)") }}
+{{- /* Whether the brain is given its database: a Secret, or in files mode a
+password-less brain.databaseUrl.url beside BRAIN_DATABASE_PASSWORD_FILE. */}}
+{{- $hasDatabase := or $databaseUrl.existingSecretName (and $secretFiles $databaseUrl.url) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -49,41 +55,48 @@ spec:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" $brain "indent" 6) }}
-{{- if and $databaseUrl.existingSecretName (eq (include "centaur.migrateOnStart" (dict "root" . "key" "brain")) "true") }}
+{{- include "centaur.podClasses" (dict "values" $brain "indent" 6) }}
+{{- if and $hasDatabase (eq (include "centaur.migrateOnStart" (dict "root" . "key" "brain")) "true") }}
       initContainers:
         # The brain owns its schema: apply its migrations (the nanocode schema
         # and the centaur_brain role) with the database owner's credentials,
         # which only this init container receives, and set the role's login
         # password from brain.databaseUrl. The service runs as centaur_brain.
         - name: migrate
-          image: {{ printf "%s:%s" $brain.image.repository $brain.image.tag | quote }}
+          image: {{ include "centaur.image" $brain.image | quote }}
           imagePullPolicy: {{ $brain.image.pullPolicy }}
           args:
             - migrate
           env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{- if $secretFiles }}
+{{ include "centaur.databaseUrlFileEnv" (dict "root" $ "name" "DATABASE_URL" "url" $databaseUrl.ownerUrl "from" "brain.databaseUrl.ownerUrl") | indent 12 }}
+{{ include "centaur.databaseUrlFileEnv" (dict "root" $ "name" "BRAIN_DATABASE_URL" "url" $databaseUrl.url "from" "brain.databaseUrl.url") | indent 12 }}
+{{- else }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "DATABASE_URL") | indent 12 }}
             - name: BRAIN_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ $databaseUrl.existingSecretName }}
                   key: {{ required "brain.databaseUrl.secretKey is required when existingSecretName is set" $databaseUrl.secretKey }}
+{{- end }}
 {{- with (include "centaur.databaseTlsEnv" $ | trim) }}
 {{ . | indent 12 }}
 {{- end }}
-{{- with $dbTlsMount }}
+{{- if or $dbTlsMount $brain.extraVolumeMounts }}
           volumeMounts:
+{{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with $brain.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
+{{- end }}
 {{- end }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
 {{- end }}
       containers:
         - name: brain
-          image: {{ printf "%s:%s" $brain.image.repository $brain.image.tag | quote }}
+          image: {{ include "centaur.image" $brain.image | quote }}
           imagePullPolicy: {{ $brain.image.pullPolicy }}
           args:
             - serve
@@ -94,7 +107,9 @@ spec:
               value: {{ $brain.defaultModel | quote }}
             - name: BRAIN_DEFAULT_THINKING
               value: {{ $brain.defaultThinking | quote }}
-{{- if $databaseUrl.existingSecretName }}
+{{- if and $secretFiles $databaseUrl.url }}
+{{ include "centaur.databaseUrlFileEnv" (dict "root" $ "name" "BRAIN_DATABASE_URL" "url" $databaseUrl.url "from" "brain.databaseUrl.url") | indent 12 }}
+{{- else if $databaseUrl.existingSecretName }}
             - name: BRAIN_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -144,10 +159,13 @@ spec:
           ports:
             - name: http
               containerPort: {{ $brain.port }}
-{{- if or $brain.trustReleaseCa $dbTlsMount }}
+{{- if or $brain.trustReleaseCa $dbTlsMount $brain.extraVolumeMounts }}
           volumeMounts:
 {{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with $brain.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
 {{- end }}
 {{- end }}
 {{- if $brain.trustReleaseCa }}
@@ -169,10 +187,13 @@ spec:
 {{ toYaml $brain.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
-{{- if or $brain.trustReleaseCa $dbTlsVolume }}
+{{- if or $brain.trustReleaseCa $dbTlsVolume $brain.extraVolumes }}
       volumes:
 {{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with $brain.extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- end }}
 {{- if $brain.trustReleaseCa }}

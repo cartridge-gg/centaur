@@ -75,9 +75,11 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.slackbotv2 "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.slackbotv2 "indent" 6) }}
       containers:
         - name: slackbotv2
-          image: {{ printf "%s:%s" .Values.slackbotv2.image.repository .Values.slackbotv2.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.slackbotv2.image | quote }}
           imagePullPolicy: {{ .Values.slackbotv2.image.pullPolicy }}
           env:
 {{- if .Values.slackbotv2.extraCaCertificates }}
@@ -95,31 +97,13 @@ spec:
             # ...) run the deployment's default harness.
             - name: SLACKBOTV2_DEFAULT_HARNESS
               value: {{ .Values.sandbox.harnessEngine | quote }}
-            - name: SLACK_BOT_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sSLACK_BOT_TOKEN" .Values.secretManager.envPrefix }}
-            - name: SLACK_SIGNING_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sSLACK_SIGNING_SECRET" .Values.secretManager.envPrefix }}
-            - name: SLACKBOT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sSLACKBOT_API_KEY" .Values.secretManager.envPrefix }}
-            - name: SLACKBOTV2_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "slackbotv2" "url" "session") | indent 18 }}
-            - name: OPENAI_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sOPENAI_API_KEY" .Values.secretManager.envPrefix }}
-                  optional: true
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "SLACK_BOT_TOKEN") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "SLACK_SIGNING_SECRET") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "SLACKBOT_API_KEY") | indent 12 }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "slackbotv2" "url" "session" "name" "SLACKBOTV2_DATABASE_URL") | indent 12 }}
+{{- with (include "centaur.sharedSecretEnv" (dict "root" $ "name" "OPENAI_API_KEY" "optional" true)) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: SLACKBOTV2_USER_NAME
               value: {{ .Values.slackbotv2.userName | quote }}
             - name: SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED
@@ -208,9 +192,11 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
 {{- end }}
+{{- if not (include "centaur.secretFiles" .) }}
           envFrom:
             - secretRef:
                 name: {{ include "centaur.secretEnvName" . }}
+{{- end }}
           ports:
             - containerPort: 3001
               name: http
@@ -237,10 +223,13 @@ spec:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.slackbotv2.resources | nindent 12 }}
-{{- if or $proactivityRules .Values.slackbotv2.extraCaCertificates $dbTlsMount }}
+{{- if or $proactivityRules .Values.slackbotv2.extraCaCertificates $dbTlsMount .Values.slackbotv2.extraVolumeMounts .Values.slackbotv2.extraVolumes }}
           volumeMounts:
 {{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with .Values.slackbotv2.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
 {{- end }}
 {{- if .Values.slackbotv2.extraCaCertificates }}
             - name: extra-ca-certificates
@@ -255,6 +244,9 @@ spec:
       volumes:
 {{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with .Values.slackbotv2.extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- if .Values.slackbotv2.extraCaCertificates }}
         - name: extra-ca-certificates

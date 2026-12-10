@@ -2854,6 +2854,38 @@ struct IronProxyArgs {
         default_value_t = 5432
     )]
     database_port: u16,
+    /// Whether per-sandbox proxies get a Postgres listener and a route to the
+    /// core database. `false` drops every database rule from their policies.
+    #[arg(
+        long = "kubernetes-iron-proxy-database-route",
+        env = "KUBERNETES_IRON_PROXY_DATABASE_ROUTE",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    iron_proxy_database_route: bool,
+    /// Whether the per-sandbox policies allow DNS to `kube-system`. `false`
+    /// when a namespace-wide policy grants DNS instead.
+    #[arg(
+        long = "kubernetes-iron-proxy-cluster-dns-egress",
+        env = "KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    iron_proxy_cluster_dns_egress: bool,
+    /// ServiceAccount the per-sandbox proxy pods run as. Unset leaves the
+    /// namespace default.
+    #[arg(
+        long = "kubernetes-iron-proxy-service-account-name",
+        env = "KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME"
+    )]
+    iron_proxy_service_account_name: Option<String>,
+    /// Namespace of the control-plane pods, when sandboxes run in a
+    /// namespace of their own. Unset means they share the sandbox namespace.
+    #[arg(
+        long = "kubernetes-control-plane-namespace",
+        env = "KUBERNETES_CONTROL_PLANE_NAMESPACE"
+    )]
+    sandbox_control_plane_namespace: Option<String>,
     /// Per-sandbox iron-proxy container resources as a JSON Kubernetes
     /// `ResourceRequirements` object.
     #[arg(
@@ -2949,6 +2981,12 @@ impl IronProxyArgs {
         config.database_namespace =
             non_empty(self.database_namespace.as_deref()).map(ToOwned::to_owned);
         config.database_port = self.database_port;
+        config.database_route = self.iron_proxy_database_route;
+        config.cluster_dns_egress = self.iron_proxy_cluster_dns_egress;
+        config.service_account_name =
+            non_empty(self.iron_proxy_service_account_name.as_deref()).map(ToOwned::to_owned);
+        config.control_plane_namespace =
+            non_empty(self.sandbox_control_plane_namespace.as_deref()).map(ToOwned::to_owned);
         config.ssh = self.ssh_config()?;
 
         self.source.apply_to_config(&mut config);
@@ -5503,6 +5541,76 @@ mod tests {
             ])
         );
         assert_eq!(config.database_namespace.as_deref(), Some("databases"));
+    }
+
+    #[test]
+    fn iron_proxy_namespace_and_policy_switches_are_read_from_the_environment() {
+        let argv = [
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--kubernetes-firewall-ca-secret-name",
+            "centaur-firewall-ca",
+            "--kubernetes-firewall-ca-key-secret-name",
+            "centaur-firewall-ca-key",
+        ];
+        let defaults = Args::try_parse_from(argv)
+            .unwrap()
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+        assert!(defaults.database_route);
+        assert!(defaults.cluster_dns_egress);
+        assert_eq!(defaults.service_account_name, None);
+        assert_eq!(defaults.control_plane_namespace, None);
+
+        // Each variable the chart sets for these (contrib/chart/templates/
+        // apirs.yaml) must be the env of an argument, or it is silently unread.
+        fn env_names(command: &clap::Command, names: &mut BTreeSet<String>) {
+            names.extend(
+                command
+                    .get_arguments()
+                    .filter_map(|arg| arg.get_env())
+                    .map(|env| env.to_string_lossy().into_owned()),
+            );
+            for sub in command.get_subcommands() {
+                env_names(sub, names);
+            }
+        }
+        let mut names = BTreeSet::new();
+        env_names(&<Args as clap::CommandFactory>::command(), &mut names);
+        for name in [
+            "KUBERNETES_IRON_PROXY_DATABASE_ROUTE",
+            "KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS",
+            "KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME",
+            "KUBERNETES_CONTROL_PLANE_NAMESPACE",
+        ] {
+            assert!(names.contains(name), "no argument reads {name}");
+        }
+
+        let config = Args::try_parse_from(argv.into_iter().chain([
+            "--kubernetes-iron-proxy-database-route",
+            "false",
+            "--kubernetes-iron-proxy-cluster-dns-egress",
+            "false",
+            "--kubernetes-iron-proxy-service-account-name",
+            "sandbox-proxy",
+            "--kubernetes-control-plane-namespace",
+            "control",
+        ]))
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        assert!(!config.database_route);
+        assert!(!config.cluster_dns_egress);
+        assert_eq!(
+            config.service_account_name.as_deref(),
+            Some("sandbox-proxy")
+        );
+        assert_eq!(config.control_plane_namespace.as_deref(), Some("control"));
     }
 
     #[test]

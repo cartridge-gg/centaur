@@ -2,6 +2,20 @@
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- /* With sandbox.namespace set, sandboxes and their proxies run in a
+namespace of their own. Policies that select them are rendered there, and
+peers on the other side of that boundary carry a namespace selector. Nothing
+below changes while sandboxes share the release namespace. */}}
+{{- $sandboxNamespaceSplit := include "centaur.sandboxNamespaceSplit" . }}
+{{- $databaseRoute := ne (toString .Values.ironProxy.databaseRoute) "false" }}
+{{- /* networkPolicy.workflowRunDatabaseEgress=false: workflow hosts get no
+direct route to the database. */}}
+{{- $workflowRunDatabase := ne (toString .Values.networkPolicy.workflowRunDatabaseEgress) "false" }}
+{{- /* Namespaces that hold pods labelled for observability egress. */}}
+{{- $observabilityNamespaces := list "" }}
+{{- if $sandboxNamespaceSplit }}
+{{- $observabilityNamespaces = list "" (include "centaur.sandboxNamespace" .) }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -54,6 +68,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{- if $workflowRunDatabase }}
         # Python workflow-host sandboxes connect to Postgres directly via
         # DATABASE_URL (the host process, not its tool calls, which go through
         # the per-sandbox iron-proxy). api-rs labels them
@@ -61,6 +76,8 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/component: workflow-run
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
+{{- end }}
 {{- end }}
 {{- if .Values.slackbotv2.enabled }}
         - podSelector:
@@ -100,12 +117,15 @@ spec:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "company-context") | nindent 14 }}
 {{- end }}
+{{- if $databaseRoute }}
         # iron-proxy pods forward the tool-server sidecar's pool to Postgres
         # (the sidecar reaches the core DB through the per-sandbox proxy, not
         # directly), so the proxy must be allowed to connect.
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
+{{- end }}
       ports:
         - protocol: TCP
           port: 5432
@@ -123,6 +143,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "centaur.fullname" . }}-workflow-run
+{{- include "centaur.sandboxNamespaceMetadata" . }}
   labels:
 {{ include "centaur.labels" . | nindent 4 }}
 spec:
@@ -132,7 +153,9 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "centaur.postgresEgress" . | nindent 4 }}
+{{- if $workflowRunDatabase }}
+    {{- include "centaur.postgresEgressFromSandbox" . | nindent 4 }}
+{{- end }}
     # Trusted workflow code may make direct outbound HTTPS calls (mirrors api-rs).
     - ports:
         - protocol: TCP
@@ -182,6 +205,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
 {{- if $console.ingress.enabled }}
         # The Console Ingress controller forwards the Console public host to
         # api-rs, on the same port as the rest of its API.
@@ -207,6 +231,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "centaur.fullname" . }}-proxy-api-server
+{{- include "centaur.sandboxNamespaceMetadata" . }}
   labels:
 {{ include "centaur.labels" . | nindent 4 }}
 spec:
@@ -220,6 +245,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" $.Release.Namespace "indent" 10) }}
       ports:
         - protocol: TCP
           port: {{ .Values.apiRs.port }}
@@ -227,22 +253,27 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 14 }}
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" $.Release.Namespace "indent" 10) }}
       ports:
         - protocol: TCP
           port: {{ .Values.proxySync.port }}
 ---
-{{- if .Values.networkPolicy.observabilityEgress.enabled }}
-{{- if not .Values.networkPolicy.observabilityEgress.destinations }}
+{{- if $.Values.networkPolicy.observabilityEgress.enabled }}
+{{- if not $.Values.networkPolicy.observabilityEgress.destinations }}
 {{- fail "networkPolicy.observabilityEgress.destinations must contain at least one destination when networkPolicy.observabilityEgress.enabled is true" }}
 {{- end }}
+{{- range $policyNamespace := $observabilityNamespaces }}
 # Sandboxes with the observability capability may call the configured
 # in-cluster observability backends.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "centaur.fullname" . }}-observability-egress
+  name: {{ include "centaur.fullname" $ }}-observability-egress
+{{- with $policyNamespace }}
+  namespace: {{ . | quote }}
+{{- end }}
   labels:
-{{ include "centaur.labels" . | nindent 4 }}
+{{ include "centaur.labels" $ | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -250,7 +281,7 @@ spec:
   policyTypes:
     - Egress
   egress:
-{{- range $index, $destination := .Values.networkPolicy.observabilityEgress.destinations }}
+{{- range $index, $destination := $.Values.networkPolicy.observabilityEgress.destinations }}
 {{- if not $destination.ports }}
 {{- fail (printf "networkPolicy.observabilityEgress.destinations[%d].ports must contain at least one port" $index) }}
 {{- end }}
@@ -274,16 +305,21 @@ spec:
 {{- end }}
 ---
 {{- end }}
-{{- if .Values.networkPolicy.otlpEgress.enabled }}
+{{- end }}
+{{- if $.Values.networkPolicy.otlpEgress.enabled }}
+{{- range $policyNamespace := $observabilityNamespaces }}
 # Pods with observability enabled may call the configured in-cluster OTLP
 # collector. Without the centaur.ai/observability-enabled=true label, default
 # deny blocks access to Laminar or other OTLP endpoints.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "centaur.fullname" . }}-otlp-egress
+  name: {{ include "centaur.fullname" $ }}-otlp-egress
+{{- with $policyNamespace }}
+  namespace: {{ . | quote }}
+{{- end }}
   labels:
-{{ include "centaur.labels" . | nindent 4 }}
+{{ include "centaur.labels" $ | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -294,11 +330,12 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
+              kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" $.Values.networkPolicy.otlpEgress.namespace | quote }}
       ports:
         - protocol: TCP
-          port: {{ .Values.networkPolicy.otlpEgress.port }}
+          port: {{ $.Values.networkPolicy.otlpEgress.port }}
 ---
+{{- end }}
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -319,11 +356,14 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
       ports:
         - protocol: TCP
           port: {{ .Values.ironProxy.service.proxyPort }}
+{{- if $databaseRoute }}
         - protocol: TCP
           port: {{ .Values.ironProxy.service.pgPort }}
+{{- end }}
         - protocol: TCP
           port: {{ .Values.ironProxy.service.managementPort }}
     # The workflow discovery service, which imports workflow modules for api-rs.
@@ -351,6 +391,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/workload: codemode
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
       ports:
         - protocol: TCP
           port: 8790
@@ -372,6 +413,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "centaur.fullname" . }}-codemode
+{{- include "centaur.sandboxNamespaceMetadata" . }}
   labels:
 {{ include "centaur.labels" . | nindent 4 }}
 spec:
@@ -385,6 +427,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" $.Release.Namespace "indent" 10) }}
       ports:
         - protocol: TCP
           port: 8790
@@ -649,6 +692,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
+{{- include "centaur.crossNamespaceSelector" (dict "root" $ "namespace" (include "centaur.sandboxNamespace" $) "indent" 10) }}
       ports:
         - protocol: TCP
           port: {{ include "centaur.onepasswordConnectPort" . }}
@@ -678,6 +722,25 @@ spec:
         - protocol: TCP
           port: {{ . }}
 {{- end }}
+---
+{{- end }}
+{{- if $sandboxNamespaceSplit }}
+# The sandbox namespace denies by default too. Sandboxes and their proxies get
+# what they need from the per-sandbox policies api-rs writes and from the
+# policies above that are rendered into this namespace; there is no
+# namespace-wide DNS rule here, so ironProxy.clusterDnsEgress decides DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "centaur.fullname" . }}-default-deny
+  namespace: {{ include "centaur.sandboxNamespace" . | quote }}
+  labels:
+{{ include "centaur.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
 ---
 {{- end }}
 {{- end }}

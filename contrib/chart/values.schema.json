@@ -21,7 +21,14 @@
       "properties": {
         "nodeSelector": { "type": "object" },
         "affinity": { "type": "object" },
-        "tolerations": { "type": "array" }
+        "tolerations": { "type": "array" },
+        "runtimeClassName": { "type": "string" },
+        "priorityClassName": { "type": "string" },
+        "extraVolumes": { "type": "array", "items": { "type": "object", "required": ["name"] } },
+        "extraVolumeMounts": {
+          "type": "array",
+          "items": { "type": "object", "required": ["name", "mountPath"] }
+        }
       }
     },
     "consoleConfig": {
@@ -115,6 +122,11 @@
           }
         },
         "secretSource": { "type": "string" },
+        "clusterDnsEgress": { "type": "boolean" },
+        "databaseRoute": { "type": "boolean" },
+        "serviceAccountName": { "type": "string" },
+        "envSecretName": { "type": "string" },
+        "bootstrapSecretName": { "type": "string" },
         "secretTtl": { "type": "string" },
         "upstreamDenyCidrs": {
           "type": "array",
@@ -151,7 +163,13 @@
     "secrets": {
       "type": "object",
       "properties": {
-        "bootstrapSecretName": { "type": "string" }
+        "bootstrapSecretName": { "type": "string" },
+        "source": { "type": "string", "enum": ["kubernetes", "files"] },
+        "filesMountPath": { "type": "string", "pattern": "^/" },
+        "optionalFiles": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" }
+        }
       }
     },
     "overlay": {
@@ -245,6 +263,10 @@
     "sandbox": {
       "type": "object",
       "properties": {
+        "namespace": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$"
+        },
         "nodeSelector": { "type": "object" },
         "hostUsers": { "type": ["boolean", "null"] },
         "containerSecurityContext": { "type": "object" },
@@ -660,6 +682,7 @@
           "items": { "type": "string" }
         },
         "apiServerPort": { "type": "integer" },
+        "workflowRunDatabaseEgress": { "type": "boolean" },
         "otlpEgress": {
           "type": "object",
           "properties": {

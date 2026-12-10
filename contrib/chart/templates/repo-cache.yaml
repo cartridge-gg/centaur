@@ -39,6 +39,8 @@
 {{- $repoCacheHasGithubToken := or .Values.repoCache.githubToken.existingSecretName .Values.repoCache.githubToken.token -}}
 {{- $repoCacheImageRepository := default .Values.sandbox.image.repository .Values.repoCache.image.repository -}}
 {{- $repoCacheImageTag := default .Values.sandbox.image.tag .Values.repoCache.image.tag -}}
+{{- $repoCacheImageDigest := ternary .Values.repoCache.image.digest .Values.sandbox.image.digest (or (not (empty .Values.repoCache.image.repository)) (not (empty .Values.repoCache.image.digest))) -}}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $repoCacheHasGithubToken "what" "repoCache.githubToken (mount the token file at /github-token/token with repoCache.extraVolumes and repoCache.extraVolumeMounts)") }}
 {{- $repoCacheImagePullPolicy := default .Values.sandbox.image.pullPolicy .Values.repoCache.image.pullPolicy -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
 {{- $repoCacheUsePvc := eq $repoCacheStorageType "persistentVolumeClaim" -}}
@@ -107,9 +109,10 @@ spec:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" .Values.repoCache "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.repoCache "indent" 6) }}
       containers:
         - name: repo-cache
-          image: {{ printf "%s:%s" $repoCacheImageRepository $repoCacheImageTag | quote }}
+          image: {{ include "centaur.image" (dict "repository" $repoCacheImageRepository "tag" $repoCacheImageTag "digest" $repoCacheImageDigest) | quote }}
           imagePullPolicy: {{ $repoCacheImagePullPolicy }}
           command:
             - /usr/local/bin/repo-cache-sync
@@ -152,6 +155,9 @@ spec:
               mountPath: /github-token
               readOnly: true
 {{- end }}
+{{- with .Values.repoCache.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
+{{- end }}
       volumes:
         - name: repo-cache
 {{- if $repoCacheUsePvc }}
@@ -170,6 +176,9 @@ spec:
             items:
               - key: {{ .Values.repoCache.githubToken.secretKey | quote }}
                 path: token
+{{- end }}
+{{- with .Values.repoCache.extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- end }}
 {{- end }}

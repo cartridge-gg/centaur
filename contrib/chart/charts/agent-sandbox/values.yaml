@@ -6,6 +6,8 @@ namespace:
 image:
   repository: registry.k8s.io/agent-sandbox/agent-sandbox-controller
   tag: ""  # required, eg. v0.3.10
+  # Pin the image by content: sha256:<64 hex>. Wins over the tag.
+  digest: ""
   pullPolicy: IfNotPresent
 
 # imagePullSecrets adds image pull secrets to the controller PodSpec (spec.template.spec.imagePullSecrets).
@@ -74,6 +76,11 @@ resources: {}
   # requests:
   #   cpu: 10m
   #   memory: 64Mi
+
+# runtimeClassName and priorityClassName for the controller pod. Empty leaves
+# the cluster default.
+runtimeClassName: ""
+priorityClassName: ""
 
 nodeSelector: {}
 

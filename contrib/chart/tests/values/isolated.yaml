@@ -1,0 +1,236 @@
+# Render-test values: sandboxes in a namespace of their own, secrets from
+# mounted files, images by digest, and every workload placed explicitly.
+# Every name is a placeholder; tests/render-test.sh layers this over
+# values.external-database.example.yaml.
+secrets:
+  source: files
+  filesMountPath: /var/run/secrets/app
+
+sandbox:
+  namespace: sandboxes
+  image:
+    digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+
+ironProxy:
+  clusterDnsEgress: false
+  databaseRoute: false
+  serviceAccountName: sandbox-proxy
+  image:
+    digest: sha256:2222222222222222222222222222222222222222222222222222222222222222
+
+codemode:
+  image:
+    digest: sha256:3333333333333333333333333333333333333333333333333333333333333333
+
+externalDatabase:
+  tls:
+    caSecretName: ""
+    caConfigMapName: database-server-ca
+
+migrations:
+  job:
+    database:
+      existingSecretName: ""
+      url: postgres://migrator@db.example.internal:5432/app
+      consoleUrl: postgres://migrator@db.example.internal:5432
+    serviceAccount:
+      create: false
+      name: migrate
+      annotations: null
+    runtimeClassName: runc
+    priorityClassName: control-plane
+    nodeSelector: {pool: control}
+    tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+    extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: migrate}}}]
+    extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+apiRs:
+  image:
+    digest: sha256:4444444444444444444444444444444444444444444444444444444444444444
+  database:
+    existingSecretName: ""
+    url: postgres://session@db.example.internal:5432/app
+    consoleUrl: postgres://console@db.example.internal:5432
+  serviceAccount:
+    create: false
+    name: api
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: api}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+proxySync:
+  image:
+    digest: sha256:5555555555555555555555555555555555555555555555555555555555555555
+  database:
+    existingSecretName: ""
+    consoleUrl: postgres://console@db.example.internal:5432
+  serviceAccount:
+    create: false
+    name: proxy-sync
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: proxy-sync}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+tokenBroker:
+  enabled: true
+  image:
+    digest: sha256:6666666666666666666666666666666666666666666666666666666666666666
+  database:
+    existingSecretName: ""
+    consoleUrl: postgres://console@db.example.internal:5432
+  serviceAccount:
+    create: false
+    name: token-broker
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: token-broker}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+companyContext:
+  enabled: true
+  image:
+    digest: sha256:7777777777777777777777777777777777777777777777777777777777777777
+  database:
+    existingSecretName: ""
+    url: postgres://company-context@db.example.internal:5432/app
+    consoleUrl: postgres://console@db.example.internal:5432
+  serviceAccount:
+    create: false
+    name: company-context
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: company-context}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+slackbotv2:
+  image:
+    digest: sha256:8888888888888888888888888888888888888888888888888888888888888888
+  database:
+    existingSecretName: ""
+    url: postgres://slackbot@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: slackbot
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: slackbot}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+linearbot:
+  image:
+    digest: sha256:9999999999999999999999999999999999999999999999999999999999999999
+  database:
+    existingSecretName: ""
+    url: postgres://linearbot@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: linearbot
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: linearbot}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+githubbot:
+  image:
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  database:
+    existingSecretName: ""
+    url: postgres://githubbot@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: githubbot
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: githubbot}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+discordbot:
+  image:
+    digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  database:
+    existingSecretName: ""
+    url: postgres://discordbot@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: discordbot
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: discordbot}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+teamsbot:
+  image:
+    digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  database:
+    existingSecretName: ""
+    url: postgres://teamsbot@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: teamsbot
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: teamsbot}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+brain:
+  image:
+    digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  databaseUrl:
+    existingSecretName: ""
+    url: postgres://brain@db.example.internal:5432/app
+  serviceAccount:
+    create: false
+    name: brain
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+  extraVolumes: [{name: secret-files, csi: {driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: {secretProviderClass: brain}}}]
+  extraVolumeMounts: [{name: secret-files, mountPath: /var/run/secrets/app, readOnly: true}]
+
+workflowDiscovery:
+  serviceAccount:
+    create: false
+    name: workflow-discovery
+    annotations: null
+  runtimeClassName: runc
+  priorityClassName: control-plane
+  nodeSelector: {pool: control}
+  tolerations: [{key: dedicated, value: control, effect: NoSchedule}]
+
+repoCache:
+  enabled: false
+
+postgres:
+  image:
+    digest: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee

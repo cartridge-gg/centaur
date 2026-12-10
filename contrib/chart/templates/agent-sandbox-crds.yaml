@@ -136,9 +136,10 @@ spec:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" .Values.apiRs "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.apiRs "indent" 6) }}
       containers:
         - name: install-crds
-          image: {{ printf "%s:%s" .Values.apiRs.image.repository .Values.apiRs.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.apiRs.image | quote }}
           imagePullPolicy: {{ .Values.apiRs.image.pullPolicy }}
           args:
             - install-agent-sandbox-crds
