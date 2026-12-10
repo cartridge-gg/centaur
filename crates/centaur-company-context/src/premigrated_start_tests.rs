@@ -8,7 +8,8 @@
 //! only by the missing privileges.
 
 use std::{
-    env,
+    env, io,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +21,7 @@ use crate::{
     credentials::PrincipalIdentity,
     custom_documents::project,
     custom_documents_api::{self, DocumentRequest},
-    database::{self, QUEUES, SchemaStartup, TextSearchBackend},
+    database::{self, QUEUES, SchemaStartup, TextSearchBackend, UnknownMigrations},
     query, sampler,
     test_support::{MIGRATIONS, fake_embeddings, test_text_search},
 };
@@ -223,6 +224,27 @@ async fn privilege(admin: &mut PgConnection, sql: &str) -> bool {
     sqlx::query_scalar(sql).fetch_one(admin).await.unwrap()
 }
 
+/// Log output captured from the current thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn message(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
@@ -236,18 +258,29 @@ async fn runtime_role_without_create_starts_against_a_migrated_database() {
     fixture.migrate().await;
     fixture.grant_runtime_privileges().await;
 
-    // The role may not create anything anywhere in the database.
+    // The role may not create anything anywhere in the database: not in the
+    // database itself, and not in any schema, the ones the service uses
+    // (company_context_system, company_context_data, absurd, public) included.
     let role = &fixture.role;
     let mut admin = fixture.admin().await;
     for check in [
         format!("select has_database_privilege('{role}', current_database(), 'CREATE')"),
         format!("select has_database_privilege('{role}', current_database(), 'TEMPORARY')"),
-        format!(
-            "select bool_or(has_schema_privilege('{role}', nspname, 'CREATE')) from pg_namespace"
-        ),
     ] {
         assert!(!privilege(&mut admin, &check).await, "{check}");
     }
+    let creatable: Vec<String> = sqlx::query_scalar(
+        "select nspname::text from pg_namespace
+         where has_schema_privilege($1, oid, 'CREATE') order by 1",
+    )
+    .bind(role)
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert!(
+        creatable.is_empty(),
+        "the runtime role may create in schemas {creatable:?}"
+    );
     admin.close().await.unwrap();
 
     // Migrating on start, the behavior before verify-only starts, fails for
@@ -486,6 +519,81 @@ async fn verify_only_start_refuses_a_schema_that_is_behind() {
         .unwrap()
         .close()
         .await;
+
+    fixture.drop().await;
+}
+
+#[tokio::test]
+async fn verify_only_start_accepts_and_reports_a_schema_that_is_ahead() {
+    let Some(server_url) = server_url() else {
+        return;
+    };
+    let fixture = Fixture::create(&server_url, "ahead").await;
+    fixture.migrate().await;
+    fixture.grant_runtime_privileges().await;
+    fixture.reject_runtime_ddl().await;
+
+    // Current: nothing to report.
+    let mut runtime = PgConnection::connect(&fixture.runtime_url).await.unwrap();
+    assert_eq!(
+        database::verify(&mut runtime, fixture.backend)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A newer version applied two migrations this build does not carry.
+    let newest = fixture.backend.migrator().iter().last().unwrap().version;
+    let unknown = [newest + 1, newest + 1000];
+    let mut admin = fixture.admin().await;
+    for version in unknown {
+        sqlx::query(
+            "insert into company_context_system._sqlx_migrations
+                 (version, description, success, checksum, execution_time)
+             values ($1, 'from a newer version', true, '\\x00', 0)",
+        )
+        .bind(version)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+    admin.close().await.unwrap();
+
+    assert_eq!(
+        database::verify(&mut runtime, fixture.backend)
+            .await
+            .unwrap(),
+        Some(UnknownMigrations {
+            count: 2,
+            highest_version: unknown[1],
+        })
+    );
+    runtime.close().await.unwrap();
+
+    // The service still starts, and says how far ahead the database is.
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let pool = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        fixture.start(SchemaStartup::VerifyOnly).await.unwrap()
+    };
+    assert!(database::ready(&pool).await);
+    pool.close().await;
+    let logs = logs.text();
+    assert!(
+        logs.contains("WARN")
+            && logs.contains(&format!(
+                "has 2 applied migration(s) this build does not carry, the highest {}",
+                unknown[1]
+            )),
+        "{logs}"
+    );
 
     fixture.drop().await;
 }

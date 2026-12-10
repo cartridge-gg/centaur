@@ -17,6 +17,8 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+use tracing::warn;
+
 use crate::config::{QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME};
 
 static PARADEDB_MIGRATOR: Migrator = sqlx::migrate!("./migrations/paradedb");
@@ -103,7 +105,20 @@ pub async fn connect(
                     .acquire()
                     .await
                     .context("connect company context database")?;
-                verify(&mut conn, backend).await?;
+                if let Some(unknown) = verify(&mut conn, backend).await? {
+                    // A newer version migrated the database first, as in a
+                    // rolling upgrade or a rollback. Accepted, but said out
+                    // loud: this build knows nothing about those changes.
+                    warn!(
+                        event = "company_context_schema_ahead",
+                        unknown_migrations = unknown.count,
+                        highest_version = unknown.highest_version,
+                        "the company-context database has {} applied migration(s) this build \
+                         does not carry, the highest {}; it was migrated by a newer version",
+                        unknown.count,
+                        unknown.highest_version
+                    );
+                }
             }
             verify_queues(&pool).await?;
             Ok(pool)
@@ -217,7 +232,15 @@ async fn absurd_installed(pool: &PgPool) -> Result<bool> {
 /// create objects. Unlike [`migrate`] it issues no DDL and takes no migration
 /// lock. Fails naming the first missing or changed migration, so the service
 /// refuses to start instead of failing on its first query.
-pub async fn verify(conn: &mut PgConnection, backend: TextSearchBackend) -> Result<()> {
+///
+/// A database that is ahead, with applied migrations this build does not
+/// carry, is accepted: during a rolling upgrade the newer version migrates
+/// before the older one stops. Those migrations are returned so the caller
+/// can report them.
+pub async fn verify(
+    conn: &mut PgConnection,
+    backend: TextSearchBackend,
+) -> Result<Option<UnknownMigrations>> {
     ensure_text_search_backend(conn, backend).await?;
     let tracked: bool = sqlx::query_scalar(
         "select to_regclass('company_context_system._sqlx_migrations') is not null",
@@ -263,7 +286,31 @@ pub async fn verify(conn: &mut PgConnection, backend: TextSearchBackend) -> Resu
             first.description
         );
     }
-    Ok(())
+    let unknown: Vec<i64> = applied
+        .iter()
+        .map(|(version, _, _)| *version)
+        .filter(|version| {
+            backend
+                .migrator()
+                .iter()
+                .all(|migration| migration.version != *version)
+        })
+        .collect();
+    Ok(unknown
+        .iter()
+        .max()
+        .map(|highest_version| UnknownMigrations {
+            count: unknown.len(),
+            highest_version: *highest_version,
+        }))
+}
+
+/// Applied migrations the running build does not carry: the database was
+/// migrated by a newer version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownMigrations {
+    pub count: usize,
+    pub highest_version: i64,
 }
 
 /// Apply pending migrations for `backend`, failing without changing the
