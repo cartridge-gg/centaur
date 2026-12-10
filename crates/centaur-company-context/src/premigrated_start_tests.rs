@@ -154,6 +154,30 @@ impl Fixture {
         admin.close().await.unwrap();
     }
 
+    /// Take CREATE away from PUBLIC on every schema that grants it, as a
+    /// least-privilege setup does: a schema an extension installs, or one
+    /// preinstalled in the database template, can let every role create in it,
+    /// which would reach the runtime role whatever it is granted itself.
+    /// Returns the schemas it changed.
+    async fn revoke_public_create(&self) -> Vec<String> {
+        let mut admin = self.admin().await;
+        let schemas: Vec<String> = sqlx::query_scalar(
+            "select nspname::text from pg_namespace
+             where has_schema_privilege('public', oid, 'CREATE') order by 1",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+        for schema in &schemas {
+            admin
+                .execute(format!(r#"revoke create on schema "{schema}" from public"#).as_str())
+                .await
+                .unwrap();
+        }
+        admin.close().await.unwrap();
+        schemas
+    }
+
     /// Make the server reject any DDL the runtime role issues, temporary
     /// objects included, whatever its privileges.
     async fn reject_runtime_ddl(&self) {
@@ -258,9 +282,22 @@ async fn runtime_role_without_create_starts_against_a_migrated_database() {
     fixture.migrate().await;
     fixture.grant_runtime_privileges().await;
 
+    // Schemas the pg_search extension installs grant CREATE to PUBLIC, so
+    // every role could create in them. A least-privilege setup revokes that.
+    // Nothing the service owns or queues through is open that way.
+    let revoked = fixture.revoke_public_create().await;
+    for schema in [
+        "company_context_system",
+        "company_context_data",
+        "absurd",
+        "public",
+    ] {
+        assert!(!revoked.iter().any(|revoked| revoked == schema), "{schema}");
+    }
+
     // The role may not create anything anywhere in the database: not in the
     // database itself, and not in any schema, the ones the service uses
-    // (company_context_system, company_context_data, absurd, public) included.
+    // included.
     let role = &fixture.role;
     let mut admin = fixture.admin().await;
     for check in [
