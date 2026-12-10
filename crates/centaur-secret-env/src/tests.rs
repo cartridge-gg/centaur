@@ -449,3 +449,16 @@ fn install_writes_the_process_environment() {
     );
     assert!(Path::new(&key_file).exists());
 }
+
+#[test]
+fn the_variables_that_hold_a_value_are_listed_for_a_child_to_drop() {
+    let env = Env::default().set(EXTRA_VARS, "HOOK_SECRET, API_KEY\nnot-a-name");
+    assert_eq!(
+        secret_vars(&SPEC, env.lookup()),
+        ["API_KEY", "PGPASSWORD", "DATABASE_URL", "HOOK_SECRET"]
+    );
+    assert_eq!(
+        secret_vars(&SPEC, Env::default().lookup()),
+        ["API_KEY", "PGPASSWORD", "DATABASE_URL"]
+    );
+}

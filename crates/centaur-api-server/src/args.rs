@@ -308,7 +308,8 @@ pub(crate) struct IronControlRuntime {
 struct ConsoleBootstrapArgs {
     #[arg(
         long = "console-initial-user-email",
-        env = "CENTAUR_CONSOLE_INITIAL_USER_EMAIL"
+        env = "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
+        hide_env_values = true
     )]
     initial_user_email: Option<String>,
     #[arg(
@@ -640,6 +641,7 @@ impl ToolGitSource {
 
 fn run_git(command: &mut Command, operation: &str) -> Result<(), ServerError> {
     command.env("GIT_TERMINAL_PROMPT", "0");
+    drop_secrets_from_child(command);
     let askpass = configure_git_askpass(command)?;
     let output = command.output()?;
     if let Some(path) = askpass {
@@ -654,6 +656,20 @@ fn run_git(command: &mut Command, operation: &str) -> Result<(), ServerError> {
         output.status,
         stderr.trim()
     )))
+}
+
+/// Removes the server's secrets and database URLs from a child's
+/// environment. git needs none of them: its token reaches it through the
+/// askpass script, which [`configure_git_askpass`] writes from this
+/// process's own environment.
+fn drop_secrets_from_child(command: &mut Command) {
+    let spec = centaur_secret_env::Spec {
+        secrets: SERVER_FILE_SECRETS,
+        database_urls: SERVER_FILE_DATABASE_URLS,
+    };
+    for name in centaur_secret_env::secret_vars(&spec, |name| env::var_os(name)) {
+        command.env_remove(name);
+    }
 }
 
 fn configure_git_askpass(command: &mut Command) -> Result<Option<PathBuf>, ServerError> {
@@ -1012,7 +1028,7 @@ impl InstallAgentSandboxCrdsArgs {
 
 #[derive(Debug, ClapArgs)]
 pub(crate) struct ServerArgs {
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: String,
     #[arg(long, env = "BIND_ADDR", default_value = "127.0.0.1:8080")]
     pub(crate) bind_addr: SocketAddr,
@@ -1222,7 +1238,8 @@ struct SandboxArgs {
     /// Bearer token for the health URLs.
     #[arg(
         long = "session-provider-health-token",
-        env = "SESSION_PROVIDER_HEALTH_TOKEN"
+        env = "SESSION_PROVIDER_HEALTH_TOKEN",
+        hide_env_values = true
     )]
     provider_health_token: Option<String>,
     #[arg(
@@ -3456,6 +3473,106 @@ mod tests {
                 "{missing:?} must fail without falling back to the environment"
             );
         }
+    }
+
+    #[test]
+    fn help_never_prints_the_value_of_a_secret() {
+        use clap::CommandFactory;
+
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            (
+                "DATABASE_URL",
+                "postgres://app:fake-db-pw@db.example/centaur",
+            ),
+            ("SESSION_PROVIDER_HEALTH_TOKEN", "fake-health-token"),
+            (
+                "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
+                "fake-operator@example.com",
+            ),
+        ]);
+        let mut command = Args::command();
+        let secret_names: Vec<&str> = SERVER_FILE_SECRETS
+            .iter()
+            .copied()
+            .chain(
+                SERVER_FILE_DATABASE_URLS
+                    .iter()
+                    .map(|database| database.url),
+            )
+            .collect();
+        let mut from_env = Vec::new();
+        for arg in command.get_arguments() {
+            let Some(name) = arg.get_env().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if secret_names.contains(&name) {
+                assert!(
+                    arg.is_hide_env_values_set(),
+                    "--{} would print the value of {name} in --help",
+                    arg.get_long().unwrap_or_default()
+                );
+                from_env.push(name);
+            }
+        }
+        for name in [
+            "DATABASE_URL",
+            "IRON_CONTROL_DATABASE_URL",
+            "SESSION_PROVIDER_HEALTH_TOKEN",
+        ] {
+            assert!(from_env.contains(&name), "{name} is no longer an argument");
+        }
+        let help = command.render_long_help().to_string();
+        assert!(help.contains("[env: DATABASE_URL]"), "{help}");
+        assert!(!help.contains("fake-"), "help prints a secret value");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_runs_without_the_servers_secrets() {
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            (
+                "DATABASE_URL",
+                "postgres://app:fake-db-pw@db.example/centaur",
+            ),
+            ("CENTAUR_JWT_SIGNING_SECRET", "fake-signing-secret"),
+            ("GITHUB_TOKEN", "fake-github-token"),
+            ("FAKE_HOOK_SECRET", "fake-hook-secret"),
+            (centaur_secret_env::EXTRA_VARS, "FAKE_HOOK_SECRET"),
+            ("FAKE_UNRELATED", "kept"),
+        ]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seen = dir.path().join("env");
+        // A stand-in for git that records the environment it was given.
+        run_git(
+            Command::new("sh").arg("-c").arg(r#"env > "$0""#).arg(&seen),
+            "record the child environment",
+        )
+        .expect("child runs");
+        let seen = fs::read_to_string(&seen).expect("recorded environment");
+        assert!(!seen.contains("fake-"), "a secret reached the child");
+        for name in SERVER_FILE_SECRETS
+            .iter()
+            .copied()
+            .chain(
+                SERVER_FILE_DATABASE_URLS
+                    .iter()
+                    .map(|database| database.url),
+            )
+            .chain(["FAKE_HOOK_SECRET"])
+        {
+            assert!(
+                !seen
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{name}="))),
+                "{name} reached the child"
+            );
+        }
+        assert!(seen.contains("FAKE_UNRELATED=kept"));
+        assert!(seen.contains("GIT_TERMINAL_PROMPT=0"));
+        // The token still reaches git, through the askpass script.
+        assert!(seen.contains("GIT_ASKPASS="));
     }
 
     #[test]

@@ -46,6 +46,10 @@ Read the relevant RFC under `rfcs/` before changing a core protocol.
   secret variable goes in the list in `args.rs` (`SERVER_FILE_SECRETS`) in the
   same change; one whose name comes from configuration is named at deploy time
   in `CENTAUR_SECRET_FILE_VARS`.
+- A child process is started without the server's secrets and database URLs
+  (`drop_secrets_from_child` in `args.rs`, used for `git`). A new spawn does
+  the same, and an argument that reads a secret from the environment sets
+  `hide_env_values`, so `--help` never prints it.
 
 ## Database changes
 

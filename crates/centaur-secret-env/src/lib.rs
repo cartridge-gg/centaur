@@ -22,6 +22,11 @@
 //! `std::env::var`, a library such as a Postgres client reading `PGPASSWORD`)
 //! sees them without knowing where they came from.
 //!
+//! A child process inherits that environment, values read from files
+//! included, exactly as it inherits plain values. A service that starts
+//! another program therefore strips them from that child first:
+//! [`secret_vars`] lists the variables of a spec that hold a value.
+//!
 //! Variables the binary does not list can be named at deploy time in
 //! [`EXTRA_VARS`].
 
@@ -156,6 +161,28 @@ pub fn resolve(
         resolved.push((database.url.to_owned(), url));
     }
     Ok(resolved)
+}
+
+/// The variables of `spec` that hold a secret value once [`install`] has
+/// run: each secret, each database URL, and each name listed in
+/// [`EXTRA_VARS`]. A process removes these from the environment of a child
+/// that has no use for them. The `X_FILE` variables are not listed; they hold
+/// paths.
+pub fn secret_vars(spec: &Spec<'_>, lookup: impl Fn(&str) -> Option<OsString>) -> Vec<String> {
+    let extra = lookup(EXTRA_VARS).unwrap_or_default();
+    let extra = extra.to_string_lossy();
+    let extra = extra
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|name| is_variable_name(name));
+    let mut seen = BTreeSet::new();
+    spec.secrets
+        .iter()
+        .copied()
+        .chain(spec.database_urls.iter().map(|database| database.url))
+        .chain(extra)
+        .filter(|name| seen.insert(*name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The value of secret `name`: the content of the file `{name}_FILE` names

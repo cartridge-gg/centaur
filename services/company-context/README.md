@@ -62,6 +62,10 @@ password file beside a URL that already has a password stops the service at
 start. `CENTAUR_SECRET_FILE_VARS` names further variables that accept
 `<NAME>_FILE`. The rules live in `crates/centaur-secret-env`.
 
+The document converters (`pdftotext`, `pandoc`) are started with only `PATH`,
+`HOME`, `TMPDIR` and the locale variables, so they see none of these values,
+however they were supplied.
+
 The service discovers live per-user broker credentials belonging to the Google
 OAuth app selected by `COMPANY_CONTEXT_GOOGLE_OAUTH_APP_SLUG` (default
 `google`); Drive sync uses those with the `drive.readonly` scope and Calendar
