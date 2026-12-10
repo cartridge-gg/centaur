@@ -348,3 +348,149 @@ the logical database.
 {{- define "centaur.proxySyncUrl" -}}
 {{- printf "http://%s:%v" (include "centaur.proxySyncName" .) .Values.proxySync.port -}}
 {{- end -}}
+
+{{- /*
+Keyword search backend the database is migrated with: an explicit
+DATABASE_TEXT_SEARCH in apiRs.extraEnv wins, then "paradedb" for the bundled
+Postgres, then externalDatabase.textSearch (default "postgres").
+*/ -}}
+{{- define "centaur.databaseTextSearch" -}}
+{{- get .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH" | default (ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled) -}}
+{{- end -}}
+
+{{- /*
+Effective values for a service key. companyContext goes through its alias
+merge; every other key is read as is. Params: root, key.
+*/ -}}
+{{- define "centaur.serviceValues" -}}
+{{- if eq .key "companyContext" -}}
+{{- include "centaur.companyContextValues" .root -}}
+{{- else -}}
+{{- toYaml (index .root.Values .key | default dict) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Whether a service applies its own schema migrations when it starts:
+`<key>.migrateOnStart`, default true. For apiRs the older apiRs.runMigrations
+must also be true. Renders "true" or "false", for an env value such as
+RUN_MIGRATIONS. Set it false when the database is migrated ahead of time (for
+example by the migrate Job) and the service connects as a role that may not
+change the schema. Params: root, key.
+*/ -}}
+{{- define "centaur.migrateOnStart" -}}
+{{- $values := include "centaur.serviceValues" . | fromYaml -}}
+{{- $migrate := true -}}
+{{- if hasKey $values "migrateOnStart" -}}
+{{- $migrate = $values.migrateOnStart -}}
+{{- end -}}
+{{- if and (eq .key "apiRs") (hasKey $values "runMigrations") (not $values.runMigrations) -}}
+{{- $migrate = false -}}
+{{- end -}}
+{{- ternary "true" "false" (eq (toString $migrate) "true") -}}
+{{- end -}}
+
+{{- /*
+Per-service database credentials. A service whose `<key>.database.existingSecretName`
+is set reads its connection URLs from that Secret, so each service can connect
+as its own least-privilege role; otherwise it reads them from the shared
+secretManager Secret under the usual keys, as before. Renders the `name` and
+`key` of a secretKeyRef. Params: root, key (values key, e.g. "proxySync"),
+url ("session" for DATABASE_URL, "console" for IRON_CONTROL_DATABASE_URL).
+*/ -}}
+{{- define "centaur.databaseUrlSecretRef" -}}
+{{- $root := .root -}}
+{{- $values := include "centaur.serviceValues" . | fromYaml -}}
+{{- $database := $values.database | default dict -}}
+{{- $isConsole := eq (default "session" .url) "console" -}}
+{{- if $database.existingSecretName -}}
+name: {{ $database.existingSecretName | quote }}
+key: {{ ternary (default "IRON_CONTROL_DATABASE_URL" $database.consoleUrlKey) (default "DATABASE_URL" $database.urlKey) $isConsole | quote }}
+{{- else -}}
+name: {{ include "centaur.secretEnvName" $root | quote }}
+key: {{ printf "%s%s" $root.Values.secretManager.envPrefix (ternary "IRON_CONTROL_DATABASE_URL" "DATABASE_URL" $isConsole) | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+TLS to the database. externalDatabase.tls.sslMode becomes PGSSLMODE and the
+CA in externalDatabase.tls.caSecretName becomes PGSSLROOTCERT. libpq (psql)
+and sqlx read both when the connection URL does not set sslmode or
+sslrootcert itself, so the same Secrets work with and without the CA. A
+caller that renders the env must also render the volume and the mount below.
+All three render nothing while sslMode and caSecretName are empty.
+*/ -}}
+{{- define "centaur.databaseTlsCaPath" -}}
+{{- $tls := .Values.externalDatabase.tls | default dict -}}
+{{- printf "%s/%s" (trimSuffix "/" (default "/etc/centaur/database-ca" $tls.mountPath)) (default "ca.crt" $tls.caSecretKey) -}}
+{{- end -}}
+
+{{- define "centaur.databaseTlsEnv" -}}
+{{- $tls := .Values.externalDatabase.tls | default dict -}}
+{{- if $tls.sslMode }}
+- name: PGSSLMODE
+  value: {{ $tls.sslMode | quote }}
+{{- end }}
+{{- if $tls.caSecretName }}
+- name: PGSSLROOTCERT
+  value: {{ include "centaur.databaseTlsCaPath" . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "centaur.databaseTlsVolumeMount" -}}
+{{- $tls := .Values.externalDatabase.tls | default dict -}}
+{{- if $tls.caSecretName }}
+- name: database-ca
+  mountPath: {{ trimSuffix "/" (default "/etc/centaur/database-ca" $tls.mountPath) | quote }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "centaur.databaseTlsVolume" -}}
+{{- $tls := .Values.externalDatabase.tls | default dict -}}
+{{- if $tls.caSecretName }}
+- name: database-ca
+  secret:
+    secretName: {{ $tls.caSecretName | quote }}
+    items:
+      - key: {{ default "ca.crt" $tls.caSecretKey | quote }}
+        path: {{ default "ca.crt" $tls.caSecretKey | quote }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+Per-service ServiceAccounts. Each entry is a values key, the component name
+its workload uses, and whether the workload renders. api-rs is not listed: it
+always renders its own ServiceAccount with the RBAC it needs.
+*/ -}}
+{{- define "centaur.serviceAccountServices" -}}
+{{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
+- {key: companyContext, component: company-context, enabled: {{ $companyContext.enabled | default false }}}
+- {key: brain, component: brain, enabled: {{ .Values.brain.enabled | default false }}}
+- {key: proxySync, component: proxy-sync, enabled: true}
+- {key: tokenBroker, component: token-broker, enabled: {{ .Values.tokenBroker.enabled | default false }}}
+- {key: workflowDiscovery, component: workflow-discovery, enabled: {{ .Values.apiRs.enabled | default false }}}
+- {key: repoCache, component: repo-cache, enabled: {{ .Values.repoCache.enabled | default false }}}
+- {key: slackbotv2, component: slackbotv2, enabled: {{ .Values.slackbotv2.enabled | default false }}}
+- {key: linearbot, component: linearbot, enabled: {{ .Values.linearbot.enabled | default false }}}
+- {key: githubbot, component: githubbot, enabled: {{ .Values.githubbot.enabled | default false }}}
+- {key: discordbot, component: discordbot, enabled: {{ .Values.discordbot.enabled | default false }}}
+- {key: teamsbot, component: teamsbot, enabled: {{ .Values.teamsbot.enabled | default false }}}
+{{- end -}}
+
+{{- /*
+The ServiceAccount a service's pods run as. With `<key>.serviceAccount.create`
+the chart renders it, named `<key>.serviceAccount.name` or after the
+component. Without create, `<key>.serviceAccount.name` names an existing one,
+and empty leaves the namespace default (the chart's behavior before per-service
+accounts). Params: root, key, component.
+*/ -}}
+{{- define "centaur.serviceAccountName" -}}
+{{- $values := include "centaur.serviceValues" . | fromYaml -}}
+{{- $serviceAccount := $values.serviceAccount | default dict -}}
+{{- if $serviceAccount.create -}}
+{{- default (include "centaur.componentName" (dict "root" .root "component" .component)) $serviceAccount.name -}}
+{{- else -}}
+{{- $serviceAccount.name | default "" -}}
+{{- end -}}
+{{- end -}}

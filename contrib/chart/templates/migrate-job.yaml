@@ -1,0 +1,206 @@
+{{- /*
+Migrate Job: applies each service's schema migrations as a separate, more
+privileged database role, so the services themselves can run as roles that
+may not change the schema (set `<service>.migrateOnStart: false`). Off by
+default. Steps run in order, one container each; the first failure fails the
+Job and later steps do not run.
+
+With migrations.job.helmHook the Job (and its ServiceAccount and
+NetworkPolicy) run as a pre-install/pre-upgrade hook, so a release rolls out
+only after its migrations applied. Without it the Job is an ordinary release
+object, named per revision so an upgrade never patches a finished Job.
+*/ -}}
+{{- $job := .Values.migrations.job -}}
+{{- if $job.enabled }}
+{{- $root := . -}}
+{{- $name := include "centaur.componentName" (dict "root" . "component" "migrate") -}}
+{{- $jobName := ternary $name (printf "%s-r%v" $name .Release.Revision | trunc 63 | trimSuffix "-") $job.helmHook -}}
+{{- $database := $job.database -}}
+{{- $secretName := required "migrations.job.database.existingSecretName is required when migrations.job.enabled=true" $database.existingSecretName -}}
+{{- $urlKey := default "DATABASE_URL" $database.urlKey -}}
+{{- $consoleUrlKey := default "IRON_CONTROL_DATABASE_URL" $database.consoleUrlKey -}}
+{{- $console := include "centaur.consoleValues" . | fromYaml -}}
+{{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
+{{- $textSearch := include "centaur.databaseTextSearch" . -}}
+{{- $steps := $job.steps -}}
+{{- $saCreate := $job.serviceAccount.create -}}
+{{- $saName := ternary (default $name $job.serviceAccount.name) (default "" $job.serviceAccount.name) $saCreate -}}
+{{- $hookAnnotations := dict -}}
+{{- $setupHookAnnotations := dict -}}
+{{- if $job.helmHook -}}
+{{- $weight := int (default -5 $job.hookWeight) -}}
+{{- $hookAnnotations = dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" (toString $weight) "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" -}}
+{{- $setupHookAnnotations = dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" (toString (sub $weight 1)) "helm.sh/hook-delete-policy" "before-hook-creation" -}}
+{{- end -}}
+{{- /* Each step: name, image, pullPolicy, args, env (a YAML list). */ -}}
+{{- $containers := list -}}
+{{- $sessionUrlEnv := printf "- name: DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" ($secretName | quote) ($urlKey | quote) -}}
+{{- $consoleUrlEnv := printf "- name: IRON_CONTROL_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s\n- name: IRON_CONTROL_DATABASE_NAME\n  value: %s" ($secretName | quote) ($consoleUrlKey | quote) ($console.database.name | quote) -}}
+{{- if and .Values.apiRs.enabled $steps.apiRs.enabled }}
+{{- $args := list "migrate" "--database-url" "$(DATABASE_URL)" "--text-search" $textSearch -}}
+{{- $containers = append $containers (dict "name" "api-rs" "image" .Values.apiRs.image "args" (default $args $steps.apiRs.args) "env" $sessionUrlEnv) -}}
+{{- end }}
+{{- if and .Values.apiRs.enabled $steps.console.enabled }}
+{{- $args := required "migrations.job.steps.console.args is required when the console step is enabled: the api-rs command that migrates the Console database and exits" $steps.console.args -}}
+{{- $containers = append $containers (dict "name" "console" "image" .Values.apiRs.image "args" $args "env" (printf "%s\n%s" $sessionUrlEnv $consoleUrlEnv)) -}}
+{{- end }}
+{{- if and .Values.brain.enabled $steps.brain.enabled }}
+{{- $env := $sessionUrlEnv -}}
+{{- if and $steps.brain.setRolePassword .Values.brain.databaseUrl.existingSecretName }}
+{{- $env = printf "%s\n- name: BRAIN_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" $env (.Values.brain.databaseUrl.existingSecretName | quote) (.Values.brain.databaseUrl.secretKey | quote) -}}
+{{- end }}
+{{- $containers = append $containers (dict "name" "brain" "image" .Values.brain.image "args" (default (list "migrate") $steps.brain.args) "env" $env) -}}
+{{- end }}
+{{- if and $companyContext.enabled $steps.companyContext.enabled }}
+{{- $env := printf "%s\n- name: DATABASE_TEXT_SEARCH\n  value: %s\n%s" $sessionUrlEnv ($textSearch | quote) $consoleUrlEnv -}}
+{{- $containers = append $containers (dict "name" "company-context" "image" $companyContext.image "args" (default (list "migrate") $steps.companyContext.args) "env" $env) -}}
+{{- end }}
+{{- range $extra := $job.extraSteps }}
+{{- $env := printf "%s\n%s" $sessionUrlEnv $consoleUrlEnv -}}
+{{- with $extra.env }}
+{{- $env = printf "%s\n%s" $env (toYaml .) -}}
+{{- end }}
+{{- $containers = append $containers (dict "name" (required "migrations.job.extraSteps[].name is required" $extra.name) "image" (required "migrations.job.extraSteps[].image is required" $extra.image) "command" $extra.command "args" $extra.args "env" $env) -}}
+{{- end }}
+{{- if not $containers }}
+{{- fail "migrations.job.enabled=true but no migration step is enabled" }}
+{{- end }}
+{{- if $saCreate }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  {{- $annotations := mergeOverwrite (deepCopy ($job.serviceAccount.annotations | default dict)) $setupHookAnnotations }}
+  {{- with $annotations }}
+  annotations:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+---
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  {{- with $setupHookAnnotations }}
+  annotations:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "centaur.postgresEgress" . | nindent 4 }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  {{- with $hookAnnotations }}
+  annotations:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+spec:
+  backoffLimit: {{ $job.backoffLimit }}
+  {{- with $job.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ . }}
+  {{- end }}
+  {{- if not $job.helmHook }}
+  {{- with $job.ttlSecondsAfterFinished }}
+  ttlSecondsAfterFinished: {{ . }}
+  {{- end }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with $saName }}
+      serviceAccountName: {{ . }}
+      {{- end }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+{{- include "centaur.podScheduling" (dict "values" $job "indent" 6) }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        {{- with $job.podSecurityContext }}
+{{ toYaml . | indent 8 }}
+        {{- end }}
+{{- $last := sub (len $containers) 1 }}
+{{- range $index, $step := $containers }}
+{{- if eq $index 0 }}
+{{- if gt (len $containers) 1 }}
+      # Every step but the last runs as an init container, so steps run in
+      # order and a failed step stops the Job before the next one.
+      initContainers:
+{{- else }}
+      containers:
+{{- end }}
+{{- else if eq $index $last }}
+      containers:
+{{- end }}
+        - name: {{ $step.name }}
+          image: {{ printf "%s:%s" $step.image.repository $step.image.tag | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $step.image.pullPolicy }}
+          {{- with $step.command }}
+          command:
+{{ toYaml . | indent 12 }}
+          {{- end }}
+          {{- with $step.args }}
+          args:
+{{ toYaml . | indent 12 }}
+          {{- end }}
+          env:
+{{ $step.env | indent 12 }}
+{{- with $database.passwordKey }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName | quote }}
+                  key: {{ . | quote }}
+{{- end }}
+            - name: RUST_LOG
+              value: info
+{{- with (include "centaur.databaseTlsEnv" $root | trim) }}
+{{ . | indent 12 }}
+{{- end }}
+          {{- with (include "centaur.databaseTlsVolumeMount" $root | trim) }}
+          volumeMounts:
+{{ . | indent 12 }}
+          {{- end }}
+          resources:
+{{ toYaml $job.resources | indent 12 }}
+          securityContext:
+{{ toYaml $root.Values.containerSecurityContext | indent 12 }}
+{{- end }}
+      {{- with (include "centaur.databaseTlsVolume" . | trim) }}
+      volumes:
+{{ . | indent 8 }}
+      {{- end }}
+{{- end }}

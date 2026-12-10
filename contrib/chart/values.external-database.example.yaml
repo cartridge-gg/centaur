@@ -1,0 +1,141 @@
+# Example: an external, pre-migrated PostgreSQL with least-privilege runtime
+# roles, a separate migrate Job, one ServiceAccount per service, and sandboxes
+# on a dedicated, isolated node pool. Every name below is a placeholder.
+#
+#   helm upgrade --install centaur contrib/chart -n centaur \
+#     -f contrib/chart/values.external-database.example.yaml
+#
+# What it renders, and what it does not:
+#   - no bundled Postgres (StatefulSet, Service, PVC): postgres.enabled=false;
+#   - a pre-install/pre-upgrade migrate Job that connects as the migration
+#     role from `centaur-db-migrator`, the only Secret holding it;
+#   - services that do not migrate at start (`migrateOnStart: false`), so their
+#     own roles need no CREATE privilege;
+#   - a ServiceAccount per service, each with its own annotations;
+#   - no Ingress, HTTPRoute or other controller-specific object: expose the
+#     Services with whatever the cluster uses, outside this chart.
+#
+# Every Secret named here must exist before installing. Database URLs should
+# use sslmode=verify-full, or leave sslmode out and rely on
+# externalDatabase.tls below.
+
+secretManager:
+  existingSecretName: centaur-infra-env
+
+firewall:
+  existingCaSecretName: centaur-firewall-ca
+  existingCaKeySecretName: centaur-firewall-ca-key
+
+console:
+  publicUrl: https://console.example.com
+
+postgres:
+  enabled: false
+
+externalDatabase:
+  # The database's private address, as a /32.
+  cidrs:
+    - 10.0.0.10/32
+  port: 5432
+  textSearch: postgres
+  tls:
+    sslMode: verify-full
+    caSecretName: centaur-db-server-ca
+    caSecretKey: ca.crt
+
+migrations:
+  job:
+    enabled: true
+    helmHook: true
+    database:
+      existingSecretName: centaur-db-migrator
+      urlKey: DATABASE_URL
+      consoleUrlKey: IRON_CONTROL_DATABASE_URL
+    serviceAccount:
+      create: true
+      annotations:
+        example.com/identity: centaur-migrate
+
+apiRs:
+  runMigrations: false
+  migrateOnStart: false
+  database:
+    existingSecretName: centaur-db-api
+  serviceAccount:
+    annotations:
+      example.com/identity: centaur-api
+
+brain:
+  enabled: true
+  migrateOnStart: false
+  databaseUrl:
+    existingSecretName: centaur-db-brain
+    secretKey: DATABASE_URL
+  serviceAccount:
+    create: true
+    annotations:
+      example.com/identity: centaur-brain
+
+companyContext:
+  enabled: true
+  migrateOnStart: false
+  database:
+    existingSecretName: centaur-db-company-context
+  serviceAccount:
+    create: true
+    annotations:
+      example.com/identity: centaur-company-context
+
+proxySync:
+  database:
+    existingSecretName: centaur-db-console
+  serviceAccount:
+    create: true
+
+tokenBroker:
+  database:
+    existingSecretName: centaur-db-console
+  serviceAccount:
+    create: true
+
+slackbotv2:
+  database:
+    existingSecretName: centaur-db-slackbot
+  serviceAccount:
+    create: true
+    annotations:
+      example.com/identity: centaur-slackbot
+
+workflowDiscovery:
+  serviceAccount:
+    create: true
+
+repoCache:
+  storage:
+    type: persistentVolumeClaim
+    persistentVolumeClaim:
+      create: true
+      storageClassName: shared-rwx
+  serviceAccount:
+    create: true
+
+sandbox:
+  runtimeClassName: gvisor
+  nodeSelector:
+    example.com/pool: sandboxes
+  tolerations:
+    - key: example.com/sandbox
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
+  stateVolume:
+    enabled: true
+    storageClassName: standard-ssd
+
+ingress:
+  enabled: false
+httpRoutes: []
+
+networkPolicy:
+  enabled: true
+  apiServerPort: 443

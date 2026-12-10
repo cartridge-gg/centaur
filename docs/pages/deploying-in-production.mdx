@@ -797,6 +797,45 @@ it:
 The Console databases have no text-search backend and move with an ordinary
 dump and restore.
 
+### Run Migrations as a Separate Step
+
+To run the services against a pre-migrated database as least-privilege roles,
+with no `CREATE` privilege, move migrations into the chart's migrate Job and
+turn them off in the services. `contrib/chart/values.external-database.example.yaml`
+puts the pieces below together.
+
+- **Migrate Job.** `migrations.job.enabled: true` renders a Job that runs each
+  enabled service's migrate command in order: `centaur-api-server migrate` for
+  the session database, `centaur-brain migrate`, the company-context service's
+  `migrate`, then any `migrations.job.extraSteps`. It connects with the
+  migration role's URLs from `migrations.job.database.existingSecretName`, a
+  Secret no other workload mounts. With `migrations.job.helmHook: true` it runs
+  as a `pre-install,pre-upgrade` hook, so a release rolls out only after its
+  migrations applied; without it the Job is a release object named per
+  revision. The Console database migrates in api-rs at start; set
+  `migrations.job.steps.console.args` to run a Console migrate command here.
+- **Services that do not migrate.** Set `<service>.migrateOnStart: false`
+  (`apiRs`, `brain`, `companyContext`) and `apiRs.runMigrations: false`.
+- **One database role per service.** `<service>.database.existingSecretName`
+  names a Secret holding that service's own `DATABASE_URL` and/or
+  `IRON_CONTROL_DATABASE_URL` (keys `urlKey` and `consoleUrlKey`). Empty keeps
+  reading the shared infra Secret.
+- **Verified TLS.** `externalDatabase.tls.sslMode: verify-full` with the
+  server CA in `externalDatabase.tls.caSecretName` renders `PGSSLMODE` and
+  `PGSSLROOTCERT`, which libpq and sqlx read when the URL does not set them.
+- **One ServiceAccount per service.** `<service>.serviceAccount.create: true`
+  renders an account named after the component (or `name`) with
+  `annotations`, for example a cloud workload-identity binding. Its API token is
+  never mounted. api-rs always has its own account, which takes
+  `apiRs.serviceAccount.annotations`.
+
+A service picks up the per-service database Secret, the TLS settings, its
+ServiceAccount and `migrateOnStart` through the chart's
+`centaur.databaseUrlSecretRef`, `centaur.databaseTls*`,
+`centaur.serviceAccountName` and `centaur.migrateOnStart` helpers; a
+service whose template does not use them yet keeps its current behavior.
+`contrib/chart/tests/render-test.sh` renders the example and checks the result.
+
 ## 7. Verify the Deployment
 
 Check health from inside the api-rs deployment first:

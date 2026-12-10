@@ -1,0 +1,321 @@
+---
+# Source: centaur/templates/migrate-job.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: t-centaur-migrate
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "-6"
+spec:
+  podSelector:
+    matchLabels:
+
+      app.kubernetes.io/name: centaur
+      app.kubernetes.io/instance: t
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: "10.0.0.10/32"
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+
+---
+# Source: centaur/templates/migrate-job.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-migrate
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: migrate
+  annotations:
+    example.com/identity: centaur-migrate
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "-6"
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/migrate-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: t-centaur-migrate
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    helm.sh/hook-weight: "-5"
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 1800
+  template:
+    metadata:
+      labels:
+
+        app.kubernetes.io/name: centaur
+        app.kubernetes.io/instance: t
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      serviceAccountName: t-centaur-migrate
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      # Every step but the last runs as an init container, so steps run in
+      # order and a failed step stops the Job before the next one.
+      initContainers:
+        - name: api-rs
+          image: "centaur-api-rs:latest"
+          imagePullPolicy: Always
+          args:
+            - migrate
+            - --database-url
+            - $(DATABASE_URL)
+            - --text-search
+            - postgres
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "DATABASE_URL"
+            - name: RUST_LOG
+              value: info
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: "/etc/centaur/database-ca/ca.crt"
+          volumeMounts:
+            - name: database-ca
+              mountPath: "/etc/centaur/database-ca"
+              readOnly: true
+          resources:
+            {}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+        - name: brain
+          image: "centaur-brain:latest"
+          imagePullPolicy: Always
+          args:
+            - migrate
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "DATABASE_URL"
+            - name: RUST_LOG
+              value: info
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: "/etc/centaur/database-ca/ca.crt"
+          volumeMounts:
+            - name: database-ca
+              mountPath: "/etc/centaur/database-ca"
+              readOnly: true
+          resources:
+            {}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+      containers:
+        - name: company-context
+          image: "centaur-company-context:latest"
+          imagePullPolicy: Always
+          args:
+            - migrate
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "DATABASE_URL"
+            - name: DATABASE_TEXT_SEARCH
+              value: "postgres"
+            - name: IRON_CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "IRON_CONTROL_DATABASE_URL"
+            - name: IRON_CONTROL_DATABASE_NAME
+              value: "iron_control_production"
+            - name: RUST_LOG
+              value: info
+            - name: PGSSLMODE
+              value: "verify-full"
+            - name: PGSSLROOTCERT
+              value: "/etc/centaur/database-ca/ca.crt"
+          volumeMounts:
+            - name: database-ca
+              mountPath: "/etc/centaur/database-ca"
+              readOnly: true
+          resources:
+            {}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+      volumes:
+        - name: database-ca
+          secret:
+            secretName: "centaur-db-server-ca"
+            items:
+              - key: "ca.crt"
+                path: "ca.crt"
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-company-context
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: company-context
+  annotations:
+
+    example.com/identity: centaur-company-context
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-brain
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: brain
+  annotations:
+
+    example.com/identity: centaur-brain
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-proxy-sync
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: proxy-sync
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-token-broker
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: token-broker
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-workflow-discovery
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: workflow-discovery
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-repo-cache
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: repo-cache
+automountServiceAccountToken: false
+
+
+---
+# Source: centaur/templates/serviceaccounts.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: t-centaur-slackbotv2
+  labels:
+
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: t
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: slackbotv2
+  annotations:
+
+    example.com/identity: centaur-slackbot
+automountServiceAccountToken: false
+
+

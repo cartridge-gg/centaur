@@ -393,6 +393,12 @@ sandbox:
 
 repoCache:
   enabled: true
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
   autoReload: true
   hostPath: /var/lib/centaur/repos
   storage:
@@ -462,6 +468,17 @@ proxySync:
   # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
   sshTargets: []
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    consoleUrlKey: IRON_CONTROL_DATABASE_URL
   # Two replicas keep sync available during pod restarts and rolling updates.
   replicaCount: 2
   nodeSelector: {}
@@ -489,6 +506,17 @@ tokenBroker:
   # Set false to run no broker, for example while another deployment refreshes
   # the same credentials. The console's own refresh jobs are unaffected.
   enabled: true
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    consoleUrlKey: IRON_CONTROL_DATABASE_URL
   replicaCount: 1
   nodeSelector: {}
   affinity: {}
@@ -522,6 +550,16 @@ tokenBroker:
 # dedicated iron-proxy with a model-only principal (follow-up).
 brain:
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Apply this service's own schema migrations when it starts. Set false when
+  # the database is migrated ahead of time (migrations.job) and the service
+  # connects as a role without the privileges migrations need.
+  migrateOnStart: true
   replicaCount: 1
   nodeSelector: {}
   #   workload: centaur-control-plane
@@ -576,6 +614,22 @@ apiClients:
 # the `centaur.companyContextValues` helper), and wins for keys set under both.
 companyContext:
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
+    consoleUrlKey: IRON_CONTROL_DATABASE_URL
+  # Apply this service's own schema migrations when it starts. Set false when
+  # the database is migrated ahead of time (migrations.job) and the service
+  # connects as a role without the privileges migrations need.
+  migrateOnStart: true
   replicaCount: 1
   nodeSelector: {}
   affinity: {}
@@ -669,6 +723,17 @@ companyContext:
 # iron-proxy/firewall.
 apiRs:
   enabled: true
+  # Metadata for the api-rs ServiceAccount, which the chart always creates
+  # (api-rs needs its Kubernetes RBAC). An empty name keeps the component name.
+  serviceAccount:
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
+    consoleUrlKey: IRON_CONTROL_DATABASE_URL
   replicaCount: 1
   # Node steering for api-rs pods. Use tolerations with a matching nodeSelector
   # to schedule onto a dedicated tainted node pool. Empty values leave
@@ -691,6 +756,11 @@ apiRs:
   # Apply the session database migrations at startup. (The Console database
   # always migrates at startup, whatever this is set to.)
   runMigrations: true
+  # Apply the session and Console migrations when api-rs starts. false also
+  # needs runMigrations=false; both default true. Set false when the databases
+  # are migrated ahead of time (migrations.job) and api-rs connects as a role
+  # without the privileges migrations need.
+  migrateOnStart: true
   # Controls whether a missing automatically derived session principal may be
   # created. "preapproved" admits only principals already present in the
   # Console; missing requester principals are omitted rather than created.
@@ -890,6 +960,17 @@ slackbotv2:
   # A change updates the pod checksum so the runtime reloads its trust at startup.
   extraCaCertificates: ""
   enabled: true
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
   replicaCount: 1
   image:
     repository: centaur-slackbotv2
@@ -1038,6 +1119,17 @@ linearbot:
   # A change updates the pod checksum so the runtime reloads its trust at startup.
   extraCaCertificates: ""
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
   replicaCount: 1
   image:
     repository: centaur-linearbot
@@ -1068,6 +1160,17 @@ githubbot:
   # A change updates the pod checksum so the runtime reloads its trust at startup.
   extraCaCertificates: ""
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
   replicaCount: 1
   image:
     repository: centaur-githubbot
@@ -1108,6 +1211,17 @@ githubbot:
 # Intent + a guild allowlist. Always exactly one replica (singleton Gateway session).
 discordbot:
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
   image:
     repository: centaur-discordbot
     tag: latest
@@ -1130,6 +1244,17 @@ discordbot:
 # default; needs a Teams app registration and Bot Framework endpoint routing.
 teamsbot:
   enabled: false
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
+  # Existing Secret with this service's own database URL(s), so it can connect
+  # as its own role. Empty reads them from secretManager.existingSecretName.
+  database:
+    existingSecretName: ""
+    urlKey: DATABASE_URL
   replicaCount: 1
   image:
     repository: centaur-teamsbot
@@ -1218,6 +1343,90 @@ externalDatabase:
   # if this setting later disagrees. To change backends, migrate a fresh
   # database and move the data into it; see the production deployment guide.
   textSearch: ""
+  # TLS to the database. sslMode is rendered as PGSSLMODE and the CA as
+  # PGSSLROOTCERT, which libpq and sqlx read when a connection URL does not set
+  # sslmode / sslrootcert itself. Use verify-full with the server's CA so the
+  # client checks both the certificate chain and the host name. Empty sslMode
+  # and caSecretName render nothing (the URL alone decides). A workload gets
+  # these once its template includes the centaur.databaseTls* helpers; the
+  # migrate Job always does.
+  tls:
+    # disable | allow | prefer | require | verify-ca | verify-full
+    sslMode: ""
+    # Existing Secret holding the server CA certificate (PEM).
+    caSecretName: ""
+    caSecretKey: ca.crt
+    mountPath: /etc/centaur/database-ca
+
+# Schema migrations as a separate step. By default every service migrates its
+# own schema when it starts (`<service>.migrateOnStart`, and
+# apiRs.runMigrations), which needs a database role allowed to create and alter
+# objects. To run the services as least-privilege roles instead, enable the
+# migrate Job with a Secret for a migration role, and set
+# `<service>.migrateOnStart: false` on the services it migrates.
+migrations:
+  job:
+    enabled: false
+    # Run as a Helm pre-install/pre-upgrade hook, so a release rolls out only
+    # after its migrations applied. Without it the Job is a regular release
+    # object named per revision, and nothing waits for it.
+    helmHook: false
+    hookWeight: -5
+    backoffLimit: 1
+    activeDeadlineSeconds: 1800
+    # Only for a Job that is not a hook (hooks are deleted on success).
+    ttlSecondsAfterFinished: 86400
+    # Credentials of the migration role. Only this Job receives them.
+    database:
+      existingSecretName: ""
+      # Key holding the session database URL (the database api-rs, the brain
+      # and company-context share).
+      urlKey: DATABASE_URL
+      # Key holding the Console database server URL (no database path; the
+      # database name comes from console.database.name).
+      consoleUrlKey: IRON_CONTROL_DATABASE_URL
+      # Optional key holding the role's password, passed as PGPASSWORD, so the
+      # URLs can leave the password out.
+      passwordKey: ""
+    serviceAccount:
+      create: true
+      name: ""
+      annotations: {}
+    # One step per service; a step runs only when its service is enabled too.
+    steps:
+      # `centaur-api-server migrate`: the session database.
+      apiRs:
+        enabled: true
+        args: []
+      # The Console database. The api-rs image migrates it at server start
+      # only; set args to a command that migrates it and exits to run it here.
+      console:
+        enabled: false
+        args: []
+      # `centaur-brain migrate`: the nanocode schema and its role.
+      brain:
+        enabled: true
+        args: []
+        # Also set the brain role's login password from brain.databaseUrl.
+        setRolePassword: false
+      # Requires a company-context image with a `migrate` command; args
+      # overrides the command.
+      companyContext:
+        enabled: true
+        args: []
+    # Further steps, run after the ones above. Each gets DATABASE_URL,
+    # IRON_CONTROL_DATABASE_URL and IRON_CONTROL_DATABASE_NAME of the
+    # migration role, plus env (a list of EnvVar).
+    #   - name: example
+    #     image: {repository: example/migrator, tag: "1.0.0"}
+    #     args: [migrate]
+    #     env: []
+    extraSteps: []
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    podSecurityContext: {}
+    resources: {}
 
 ingress:
   enabled: false
@@ -1238,6 +1447,12 @@ httpRoutes: []
 # runtimeClassName, priorityClassName, hostUsers, podAnnotations, and
 # containerSecurityContext) as sandbox pods.
 workflowDiscovery:
+  # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
+  # create=false with an empty name keeps the namespace default account.
+  serviceAccount:
+    create: false
+    name: ""
+    annotations: {}
   resources:
     requests:
       cpu: 50m
