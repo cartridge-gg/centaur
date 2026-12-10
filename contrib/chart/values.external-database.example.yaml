@@ -15,9 +15,10 @@
 #   - no Ingress, HTTPRoute or other controller-specific object: expose the
 #     Services with whatever the cluster uses, outside this chart.
 #
-# Every Secret named here must exist before installing. Database URLs should
-# use sslmode=verify-full, or leave sslmode out and rely on
-# externalDatabase.tls below.
+# Every Secret named here must exist before installing. Leave sslmode out of
+# the database URLs and let externalDatabase.tls below set it for every
+# workload. `centaur-db-migrator` holds the migration role's URLs without a
+# password, and the password under its own key.
 
 secretManager:
   existingSecretName: centaur-infra-env
@@ -39,6 +40,9 @@ externalDatabase:
   port: 5432
   textSearch: postgres
   tls:
+    # verify-full needs a certificate that names the host in the URLs. For a
+    # database reached by IP address whose certificate has no IP subject
+    # alternative name, use verify-ca.
     sslMode: verify-full
     caSecretName: centaur-db-server-ca
     caSecretKey: ca.crt
@@ -51,13 +55,17 @@ migrations:
       existingSecretName: centaur-db-migrator
       urlKey: DATABASE_URL
       consoleUrlKey: IRON_CONTROL_DATABASE_URL
+      passwordKey: PGPASSWORD
     serviceAccount:
       create: true
       annotations:
         example.com/identity: centaur-migrate
+    steps:
+      brain:
+        # The brain role's login password comes from brain.databaseUrl below.
+        setRolePassword: true
 
 apiRs:
-  runMigrations: false
   migrateOnStart: false
   database:
     existingSecretName: centaur-db-api

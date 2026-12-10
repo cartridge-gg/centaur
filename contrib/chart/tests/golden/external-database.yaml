@@ -12,7 +12,7 @@ metadata:
     app.kubernetes.io/component: migrate
   annotations:
     helm.sh/hook: pre-install,pre-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
     helm.sh/hook-weight: "-6"
 spec:
   podSelector:
@@ -57,7 +57,7 @@ metadata:
   annotations:
     example.com/identity: centaur-migrate
     helm.sh/hook: pre-install,pre-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
     helm.sh/hook-weight: "-6"
 automountServiceAccountToken: false
 
@@ -107,12 +107,26 @@ spec:
             - $(DATABASE_URL)
             - --text-search
             - postgres
+            - --console-database-url
+            - $(IRON_CONTROL_DATABASE_URL)
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: "centaur-db-migrator"
                   key: "DATABASE_URL"
+            - name: IRON_CONTROL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "IRON_CONTROL_DATABASE_URL"
+            - name: PGDATABASE
+              value: "iron_control_production"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "PGPASSWORD"
             - name: RUST_LOG
               value: info
             - name: PGSSLMODE
@@ -141,6 +155,16 @@ spec:
                 secretKeyRef:
                   name: "centaur-db-migrator"
                   key: "DATABASE_URL"
+            - name: BRAIN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-brain"
+                  key: "DATABASE_URL"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "centaur-db-migrator"
+                  key: "PGPASSWORD"
             - name: RUST_LOG
               value: info
             - name: PGSSLMODE
@@ -172,13 +196,11 @@ spec:
                   key: "DATABASE_URL"
             - name: DATABASE_TEXT_SEARCH
               value: "postgres"
-            - name: IRON_CONTROL_DATABASE_URL
+            - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: "centaur-db-migrator"
-                  key: "IRON_CONTROL_DATABASE_URL"
-            - name: IRON_CONTROL_DATABASE_NAME
-              value: "iron_control_production"
+                  key: "PGPASSWORD"
             - name: RUST_LOG
               value: info
             - name: PGSSLMODE

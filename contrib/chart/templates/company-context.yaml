@@ -1,4 +1,6 @@
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- if $companyContext.enabled }}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "company-context") }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
@@ -47,6 +49,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "company-context") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "companyContext" "component" "company-context") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -62,8 +67,7 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ $secretEnv }}
-                  key: {{ printf "%sDATABASE_URL" $prefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "companyContext" "url" "session") | indent 18 }}
             # The same keyword search backend api-rs migrates the database with.
             - name: DATABASE_TEXT_SEARCH
               value: {{ get .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH" | default (ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled) | quote }}
@@ -78,8 +82,7 @@ spec:
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ $secretEnv }}
-                  key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $prefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "companyContext" "url" "console") | indent 18 }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
             - name: IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY
@@ -180,6 +183,9 @@ spec:
               value: {{ $companyContext.embeddingsModel | quote }}
             - name: COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS
               value: {{ $companyContext.embeddingsDimensions | quote }}
+{{- with (include "centaur.databaseTlsEnv" $ | trim) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: RUST_LOG
               value: info
 {{- range $name, $value := $companyContext.extraEnv }}
@@ -201,6 +207,14 @@ spec:
 {{ toYaml $companyContext.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- with $dbTlsMount }}
+          volumeMounts:
+{{ . | indent 12 }}
+{{- end }}
+{{- with $dbTlsVolume }}
+      volumes:
+{{ . | indent 8 }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1

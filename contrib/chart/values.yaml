@@ -394,7 +394,9 @@ sandbox:
 repoCache:
   enabled: true
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -469,7 +471,9 @@ proxySync:
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
   sshTargets: []
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -507,7 +511,9 @@ tokenBroker:
   # the same credentials. The console's own refresh jobs are unaffected.
   enabled: true
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -551,14 +557,17 @@ tokenBroker:
 brain:
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
     annotations: {}
-  # Apply this service's own schema migrations when it starts. Set false when
-  # the database is migrated ahead of time (migrations.job) and the service
-  # connects as a role without the privileges migrations need.
+  # Apply this service's own schema migrations when it starts, in the pod's
+  # `migrate` init container. false renders no init container, so the database
+  # owner's credentials never reach the pod: migrate ahead of time instead
+  # (migrations.job, whose brain step can also set the role's password).
   migrateOnStart: true
   replicaCount: 1
   nodeSelector: {}
@@ -615,7 +624,9 @@ apiClients:
 companyContext:
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -723,8 +734,9 @@ companyContext:
 # iron-proxy/firewall.
 apiRs:
   enabled: true
-  # Metadata for the api-rs ServiceAccount, which the chart always creates
-  # (api-rs needs its Kubernetes RBAC). An empty name keeps the component name.
+  # Name and annotations of the api-rs ServiceAccount, which the chart always
+  # creates and binds to the Role api-rs needs. An empty name keeps the
+  # component name.
   serviceAccount:
     name: ""
     annotations: {}
@@ -754,12 +766,13 @@ apiRs:
   # metadata. Empty falls back to slackbotv2.mcpPublicUrl.
   mcpPublicUrl: ""
   # Apply the session database migrations at startup. (The Console database
-  # always migrates at startup, whatever this is set to.)
+  # migrates at startup whatever this is set to, unless migrateOnStart is false.)
   runMigrations: true
-  # Apply the session and Console migrations when api-rs starts. false also
-  # needs runMigrations=false; both default true. Set false when the databases
-  # are migrated ahead of time (migrations.job) and api-rs connects as a role
-  # without the privileges migrations need.
+  # Migrate on start. false makes api-rs create nothing (it also renders
+  # RUN_MIGRATIONS=false): it checks that the session and Console schemas and
+  # the workflow queues are current and refuses to start otherwise. Set false
+  # when the databases are migrated ahead of time (migrations.job) and api-rs
+  # connects as a role without the privileges migrations need.
   migrateOnStart: true
   # Controls whether a missing automatically derived session principal may be
   # created. "preapproved" admits only principals already present in the
@@ -961,7 +974,9 @@ slackbotv2:
   extraCaCertificates: ""
   enabled: true
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -1120,7 +1135,9 @@ linearbot:
   extraCaCertificates: ""
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -1161,7 +1178,9 @@ githubbot:
   extraCaCertificates: ""
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -1212,7 +1231,9 @@ githubbot:
 discordbot:
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -1245,7 +1266,9 @@ discordbot:
 teamsbot:
   enabled: false
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""
@@ -1343,13 +1366,23 @@ externalDatabase:
   # if this setting later disagrees. To change backends, migrate a fresh
   # database and move the data into it; see the production deployment guide.
   textSearch: ""
-  # TLS to the database. sslMode is rendered as PGSSLMODE and the CA as
-  # PGSSLROOTCERT, which libpq and sqlx read when a connection URL does not set
-  # sslmode / sslrootcert itself. Use verify-full with the server's CA so the
-  # client checks both the certificate chain and the host name. Empty sslMode
-  # and caSecretName render nothing (the URL alone decides). A workload gets
-  # these once its template includes the centaur.databaseTls* helpers; the
-  # migrate Job always does.
+  # TLS to the database, for every workload that connects to it (api-rs, the
+  # brain, company-context, proxy-sync, token-broker, the chat bots, their
+  # init containers and the migrate Job). sslMode is rendered as PGSSLMODE and
+  # the CA as PGSSLROOTCERT, which libpq and sqlx read when a connection URL
+  # does not set sslmode / sslrootcert itself; a URL that sets them wins. Empty
+  # sslMode and caSecretName render nothing (the URL alone decides).
+  #
+  # verify-full checks the certificate chain and that the certificate names
+  # the host in the URL. A database reached by IP address whose certificate
+  # carries no IP subject alternative name (common for managed databases on a
+  # private address) cannot pass that name check: use verify-ca with the
+  # server's CA there, or connect by a DNS name the certificate covers.
+  #
+  # The chat bots (Node) turn on TLS with full verification for require,
+  # verify-ca and verify-full alike, and take the CA through
+  # NODE_EXTRA_CA_CERTS. A bot that sets its own extraCaCertificates keeps that
+  # file, so add the database CA to it.
   tls:
     # disable | allow | prefer | require | verify-ca | verify-full
     sslMode: ""
@@ -1359,17 +1392,19 @@ externalDatabase:
     mountPath: /etc/centaur/database-ca
 
 # Schema migrations as a separate step. By default every service migrates its
-# own schema when it starts (`<service>.migrateOnStart`, and
-# apiRs.runMigrations), which needs a database role allowed to create and alter
-# objects. To run the services as least-privilege roles instead, enable the
-# migrate Job with a Secret for a migration role, and set
-# `<service>.migrateOnStart: false` on the services it migrates.
+# own schema when it starts (`<service>.migrateOnStart`), which needs a
+# database role allowed to create and alter objects. To run the services as
+# least-privilege roles instead, enable the migrate Job with a Secret for a
+# migration role, and set `<service>.migrateOnStart: false` on the services it
+# migrates.
 migrations:
   job:
     enabled: false
     # Run as a Helm pre-install/pre-upgrade hook, so a release rolls out only
     # after its migrations applied. Without it the Job is a regular release
-    # object named per revision, and nothing waits for it.
+    # object that nothing waits for, named after a hash of its own spec so a
+    # changed image or setting creates a new Job (services started before it
+    # finishes restart until their schema is current).
     helmHook: false
     hookWeight: -5
     backoffLimit: 1
@@ -1380,13 +1415,15 @@ migrations:
     database:
       existingSecretName: ""
       # Key holding the session database URL (the database api-rs, the brain
-      # and company-context share).
+      # and company-context share), database name included.
       urlKey: DATABASE_URL
-      # Key holding the Console database server URL (no database path; the
-      # database name comes from console.database.name).
+      # Key holding the Console database URL: either a server URL with no
+      # database path, like the services' IRON_CONTROL_DATABASE_URL (the Job
+      # then migrates console.database.name), or one whose path is that name.
       consoleUrlKey: IRON_CONTROL_DATABASE_URL
-      # Optional key holding the role's password, passed as PGPASSWORD, so the
-      # URLs can leave the password out.
+      # Optional key holding the role's password, passed as PGPASSWORD.
+      # Prefer it to a password inside the URLs: api-rs's migrate command
+      # takes its URLs as arguments, which are visible in the process list.
       passwordKey: ""
     serviceAccount:
       create: true
@@ -1394,14 +1431,11 @@ migrations:
       annotations: {}
     # One step per service; a step runs only when its service is enabled too.
     steps:
-      # `centaur-api-server migrate`: the session database.
+      # `centaur-api-server migrate`: the session database, the workflow
+      # queues and the Console database (--console-database-url), which is
+      # everything api-rs checks when apiRs.migrateOnStart is false.
       apiRs:
         enabled: true
-        args: []
-      # The Console database. The api-rs image migrates it at server start
-      # only; set args to a command that migrates it and exits to run it here.
-      console:
-        enabled: false
         args: []
       # `centaur-brain migrate`: the nanocode schema and its role.
       brain:
@@ -1409,8 +1443,8 @@ migrations:
         args: []
         # Also set the brain role's login password from brain.databaseUrl.
         setRolePassword: false
-      # Requires a company-context image with a `migrate` command; args
-      # overrides the command.
+      # `centaur-company-context migrate`: its schema and queues. It gets the
+      # session database URL and the text-search backend only.
       companyContext:
         enabled: true
         args: []
@@ -1448,7 +1482,9 @@ httpRoutes: []
 # containerSecurityContext) as sandbox pods.
 workflowDiscovery:
   # Own ServiceAccount for this service's pods (see templates/serviceaccounts.yaml).
-  # create=false with an empty name keeps the namespace default account.
+  # create=false with a name runs the pods as that existing account; with an
+  # empty name they keep the namespace default account. Its API token is not
+  # mounted either way.
   serviceAccount:
     create: false
     name: ""

@@ -310,7 +310,9 @@ Console-database clients use it so they start only after api-rs has applied
 the schema.
 
 Params: root, name (container name), database (PGDATABASE), query (SQL returning
-t for ready), message (log line while waiting). It connects through
+t for ready), message (log line while waiting), key (optional values key of the
+calling service, whose `database.existingSecretName` then supplies the URL). A
+caller must also render centaur.databaseTlsVolume in its pod. It connects through
 IRON_CONTROL_DATABASE_URL, which carries no database path, so PGDATABASE selects
 the logical database.
 */ -}}
@@ -331,10 +333,21 @@ the logical database.
     - name: CONSOLE_DATABASE_URL
       valueFrom:
         secretKeyRef:
+{{- if .key }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $root "key" .key "url" "console") | indent 10 }}
+{{- else }}
           name: {{ include "centaur.secretEnvName" $root }}
           key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $root.Values.secretManager.envPrefix }}
+{{- end }}
     - name: PGDATABASE
       value: {{ .database | quote }}
+{{- with (include "centaur.databaseTlsEnv" $root | trim) }}
+{{ . | indent 4 }}
+{{- end }}
+{{- with (include "centaur.databaseTlsVolumeMount" $root | trim) }}
+  volumeMounts:
+{{ . | indent 4 }}
+{{- end }}
   securityContext:
 {{ toYaml $root.Values.containerSecurityContext | nindent 4 }}
     seccompProfile:
@@ -372,20 +385,17 @@ merge; every other key is read as is. Params: root, key.
 
 {{- /*
 Whether a service applies its own schema migrations when it starts:
-`<key>.migrateOnStart`, default true. For apiRs the older apiRs.runMigrations
-must also be true. Renders "true" or "false", for an env value such as
-RUN_MIGRATIONS. Set it false when the database is migrated ahead of time (for
-example by the migrate Job) and the service connects as a role that may not
-change the schema. Params: root, key.
+`<key>.migrateOnStart`, default true. Renders "true" or "false"; anything but
+true (the boolean or the string, as `--set-string` passes it) is "false". Set
+it false when the database is migrated ahead of time (for example by the
+migrate Job) and the service connects as a role that may not change the
+schema. Params: root, key.
 */ -}}
 {{- define "centaur.migrateOnStart" -}}
 {{- $values := include "centaur.serviceValues" . | fromYaml -}}
 {{- $migrate := true -}}
 {{- if hasKey $values "migrateOnStart" -}}
 {{- $migrate = $values.migrateOnStart -}}
-{{- end -}}
-{{- if and (eq .key "apiRs") (hasKey $values "runMigrations") (not $values.runMigrations) -}}
-{{- $migrate = false -}}
 {{- end -}}
 {{- ternary "true" "false" (eq (toString $migrate) "true") -}}
 {{- end -}}
@@ -407,8 +417,8 @@ url ("session" for DATABASE_URL, "console" for IRON_CONTROL_DATABASE_URL).
 name: {{ $database.existingSecretName | quote }}
 key: {{ ternary (default "IRON_CONTROL_DATABASE_URL" $database.consoleUrlKey) (default "DATABASE_URL" $database.urlKey) $isConsole | quote }}
 {{- else -}}
-name: {{ include "centaur.secretEnvName" $root | quote }}
-key: {{ printf "%s%s" $root.Values.secretManager.envPrefix (ternary "IRON_CONTROL_DATABASE_URL" "DATABASE_URL" $isConsole) | quote }}
+name: {{ include "centaur.secretEnvName" $root }}
+key: {{ printf "%s%s" $root.Values.secretManager.envPrefix (ternary "IRON_CONTROL_DATABASE_URL" "DATABASE_URL" $isConsole) }}
 {{- end -}}
 {{- end -}}
 
@@ -428,12 +438,35 @@ All three render nothing while sslMode and caSecretName are empty.
 {{- define "centaur.databaseTlsEnv" -}}
 {{- $tls := .Values.externalDatabase.tls | default dict -}}
 {{- if $tls.sslMode }}
+{{- if not (has (toString $tls.sslMode) (list "disable" "allow" "prefer" "require" "verify-ca" "verify-full")) }}
+{{- fail (printf "externalDatabase.tls.sslMode=%q is not one of disable, allow, prefer, require, verify-ca, verify-full" (toString $tls.sslMode)) }}
+{{- end }}
 - name: PGSSLMODE
   value: {{ $tls.sslMode | quote }}
 {{- end }}
 {{- if $tls.caSecretName }}
 - name: PGSSLROOTCERT
   value: {{ include "centaur.databaseTlsCaPath" . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+The same for a Node service (the chat bots, which connect with node-postgres).
+node-postgres reads PGSSLMODE: require, verify-ca and verify-full all turn on
+TLS with full verification (chain and host name) against Node's trust store.
+It does not read PGSSLROOTCERT, so the database CA is added to that trust
+store through NODE_EXTRA_CA_CERTS. Node takes a single file there: a service
+that already sets it from its own `extraCaCertificates` keeps that file, and
+its bundle must then include the database CA (the connection fails closed if
+it does not). Params: root, extraCa (the service's extraCaCertificates, or
+empty).
+*/ -}}
+{{- define "centaur.databaseTlsNodeEnv" -}}
+{{- $tls := .root.Values.externalDatabase.tls | default dict -}}
+{{- include "centaur.databaseTlsEnv" .root }}
+{{- if and $tls.caSecretName (not .extraCa) }}
+- name: NODE_EXTRA_CA_CERTS
+  value: {{ include "centaur.databaseTlsCaPath" .root | quote }}
 {{- end }}
 {{- end -}}
 

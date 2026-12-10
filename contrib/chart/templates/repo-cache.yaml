@@ -99,6 +99,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "repo-cache") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "repoCache" "component" "repo-cache") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}

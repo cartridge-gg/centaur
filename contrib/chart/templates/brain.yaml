@@ -1,4 +1,6 @@
 {{- if .Values.brain.enabled }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "brain") }}
 {{- $brain := .Values.brain }}
 {{- $databaseUrl := $brain.databaseUrl }}
@@ -39,12 +41,15 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "brain" "component" "brain") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" $brain "indent" 6) }}
-{{- if $databaseUrl.existingSecretName }}
+{{- if and $databaseUrl.existingSecretName (eq (include "centaur.migrateOnStart" (dict "root" . "key" "brain")) "true") }}
       initContainers:
         # The brain owns its schema: apply its migrations (the nanocode schema
         # and the centaur_brain role) with the database owner's credentials,
@@ -66,6 +71,13 @@ spec:
                 secretKeyRef:
                   name: {{ $databaseUrl.existingSecretName }}
                   key: {{ required "brain.databaseUrl.secretKey is required when existingSecretName is set" $databaseUrl.secretKey }}
+{{- with (include "centaur.databaseTlsEnv" $ | trim) }}
+{{ . | indent 12 }}
+{{- end }}
+{{- with $dbTlsMount }}
+          volumeMounts:
+{{ . | indent 12 }}
+{{- end }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
 {{- end }}
@@ -116,6 +128,9 @@ spec:
               value: /etc/centaur-ca
 {{- end }}
 {{- end }}
+{{- with (include "centaur.databaseTlsEnv" $ | trim) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: RUST_LOG
               value: info
 {{- range $name, $value := $brain.extraEnv }}
@@ -129,8 +144,13 @@ spec:
           ports:
             - name: http
               containerPort: {{ $brain.port }}
-{{- if $brain.trustReleaseCa }}
+{{- if or $brain.trustReleaseCa $dbTlsMount }}
           volumeMounts:
+{{- with $dbTlsMount }}
+{{ . | indent 12 }}
+{{- end }}
+{{- end }}
+{{- if $brain.trustReleaseCa }}
             # Only the certificate is projected; the CA private key never leaves
             # $firewall.existingCaKeySecretName.
             - name: release-ca
@@ -149,8 +169,13 @@ spec:
 {{ toYaml $brain.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
-{{- if $brain.trustReleaseCa }}
+{{- if or $brain.trustReleaseCa $dbTlsVolume }}
       volumes:
+{{- with $dbTlsVolume }}
+{{ . | indent 8 }}
+{{- end }}
+{{- end }}
+{{- if $brain.trustReleaseCa }}
         - name: release-ca
           secret:
             secretName: {{ include "centaur.trustedCaSecretName" . }}

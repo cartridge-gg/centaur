@@ -1,4 +1,6 @@
 {{- if .Values.discordbot.enabled }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -24,6 +26,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "discordbot") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "discordbot" "component" "discordbot") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       # Allow the Gateway to drain and close cleanly on SIGTERM (protects the IDENTIFY budget).
       terminationGracePeriodSeconds: 35
       {{- with .Values.global.imagePullSecrets }}
@@ -35,6 +40,9 @@ spec:
           image: {{ printf "%s:%s" .Values.discordbot.image.repository .Values.discordbot.image.tag | quote }}
           imagePullPolicy: {{ .Values.discordbot.image.pullPolicy }}
           env:
+{{- with (include "centaur.databaseTlsNodeEnv" (dict "root" $ "extraCa" "") | trim) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: PORT
               value: "3001"
             - name: CENTAUR_API_URL
@@ -62,8 +70,7 @@ spec:
             - name: DISCORDBOT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "discordbot" "url" "session") | indent 18 }}
             - name: DISCORDBOT_USER_NAME
               value: {{ .Values.discordbot.userName | quote }}
             - name: DISCORDBOT_GUILD_ALLOWLIST
@@ -114,6 +121,14 @@ spec:
             runAsGroup: 1000
           resources:
 {{ toYaml .Values.discordbot.resources | nindent 12 }}
+{{- with $dbTlsMount }}
+          volumeMounts:
+{{ . | indent 12 }}
+{{- end }}
+{{- with $dbTlsVolume }}
+      volumes:
+{{ . | indent 8 }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

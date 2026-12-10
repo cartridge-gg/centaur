@@ -772,7 +772,10 @@ a user that does not need to create roles or extensions.
 The Console database (`iron_control_production`) is separate: api-rs migrates it
 on every start, whatever `apiRs.runMigrations` says, through
 `IRON_CONTROL_DATABASE_URL`, then creates the initial Console admin if the
-Console has no users.
+Console has no users. With `apiRs.migrateOnStart: false` it migrates neither
+database and only checks them; `centaur-api-server migrate` then migrates the
+Console database too when given `--console-database-url` (see
+[Run Migrations as a Separate Step](#run-migrations-as-a-separate-step)).
 
 A database keeps the backend it was first migrated with; there is no in-place
 switch. Migrations, at startup or through `centaur-api-server migrate`, fail if
@@ -805,36 +808,53 @@ turn them off in the services. `contrib/chart/values.external-database.example.y
 puts the pieces below together.
 
 - **Migrate Job.** `migrations.job.enabled: true` renders a Job that runs each
-  enabled service's migrate command in order: `centaur-api-server migrate` for
-  the session database, `centaur-brain migrate`, the company-context service's
-  `migrate`, then any `migrations.job.extraSteps`. It connects with the
-  migration role's URLs from `migrations.job.database.existingSecretName`, a
-  Secret no other workload mounts. With `migrations.job.helmHook: true` it runs
-  as a `pre-install,pre-upgrade` hook, so a release rolls out only after its
-  migrations applied; without it the Job is a release object named per
-  revision. The Console database migrates in api-rs at start; set
-  `migrations.job.steps.console.args` to run a Console migrate command here.
+  enabled service's migrate command in order: `centaur-api-server migrate`
+  (the session database, the workflow queues and, through
+  `--console-database-url`, the Console database), `centaur-brain migrate`,
+  `centaur-company-context migrate`, then any `migrations.job.extraSteps`. It
+  connects with the migration role's URLs from
+  `migrations.job.database.existingSecretName`, a Secret no other workload
+  mounts. The Console URL there may be a server URL with no database path, like
+  the services' own; the Job then migrates `console.database.name`. Keep the
+  role's password out of the URLs and name its key in
+  `migrations.job.database.passwordKey` (passed as `PGPASSWORD`): api-rs's
+  migrate command takes its URLs as arguments, which show in the process list.
+  With `migrations.job.helmHook: true` the Job runs as a
+  `pre-install,pre-upgrade` hook, so a release rolls out only after its
+  migrations applied, and the Job, its ServiceAccount and its NetworkPolicy
+  are deleted once it succeeds. Without the hook the Job is a release object
+  whose name ends in a hash of its spec, so a new image or setting creates a
+  new Job, also under tools that render with `helm template`.
 - **Services that do not migrate.** Set `<service>.migrateOnStart: false`
-  (`apiRs`, `brain`, `companyContext`) and `apiRs.runMigrations: false`.
+  (`apiRs`, `brain`, `companyContext`). api-rs and company-context then issue
+  no DDL: they check that their schemas and queues are current and refuse to
+  start otherwise. api-rs checks the Console database too, which is why the
+  Job migrates it. The brain's pod renders no `migrate` init container, so the
+  database owner's credentials never reach it.
 - **One database role per service.** `<service>.database.existingSecretName`
   names a Secret holding that service's own `DATABASE_URL` and/or
-  `IRON_CONTROL_DATABASE_URL` (keys `urlKey` and `consoleUrlKey`). Empty keeps
-  reading the shared infra Secret.
-- **Verified TLS.** `externalDatabase.tls.sslMode: verify-full` with the
-  server CA in `externalDatabase.tls.caSecretName` renders `PGSSLMODE` and
-  `PGSSLROOTCERT`, which libpq and sqlx read when the URL does not set them.
+  `IRON_CONTROL_DATABASE_URL` (keys `urlKey` and `consoleUrlKey`), for
+  `apiRs`, `companyContext`, `proxySync`, `tokenBroker` and the chat bots.
+  Empty keeps reading the shared infra Secret. The brain takes its own URL
+  from `brain.databaseUrl`.
+- **Verified TLS.** `externalDatabase.tls.sslMode` with the server CA in
+  `externalDatabase.tls.caSecretName` renders `PGSSLMODE` and `PGSSLROOTCERT`
+  on every workload that connects to the database, the migrate Job included.
+  libpq and sqlx read both when the URL does not set them. `verify-full`
+  checks the chain and the host name. A managed database reached by IP address
+  whose certificate carries no IP subject alternative name cannot pass the
+  name check: use `verify-ca` there, or a DNS name the certificate covers. The
+  chat bots verify chain and host name for `require`, `verify-ca` and
+  `verify-full` alike and get the CA through `NODE_EXTRA_CA_CERTS`; a bot with
+  its own `extraCaCertificates` keeps that file, so add the database CA to it.
 - **One ServiceAccount per service.** `<service>.serviceAccount.create: true`
   renders an account named after the component (or `name`) with
-  `annotations`, for example a cloud workload-identity binding. Its API token is
-  never mounted. api-rs always has its own account, which takes
-  `apiRs.serviceAccount.annotations`.
+  `annotations`, for example a cloud workload-identity binding, and the
+  service's pods run as it. Its API token is never mounted. api-rs always has
+  its own account, which takes `apiRs.serviceAccount.name` and `annotations`.
 
-A service picks up the per-service database Secret, the TLS settings, its
-ServiceAccount and `migrateOnStart` through the chart's
-`centaur.databaseUrlSecretRef`, `centaur.databaseTls*`,
-`centaur.serviceAccountName` and `centaur.migrateOnStart` helpers; a
-service whose template does not use them yet keeps its current behavior.
-`contrib/chart/tests/render-test.sh` renders the example and checks the result.
+`contrib/chart/tests/render-test.sh` renders the example and checks that each
+of these settings reaches the pods it is meant for.
 
 ## 7. Verify the Deployment
 

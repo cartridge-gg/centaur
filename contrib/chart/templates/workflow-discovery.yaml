@@ -41,6 +41,9 @@ spec:
       {{- end }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "workflowDiscovery" "component" "workflow-discovery") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with $sandbox.runtimeClassName }}
       runtimeClassName: {{ . | quote }}
       {{- end }}

@@ -1,4 +1,6 @@
 {{- if .Values.teamsbot.enabled }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -19,6 +21,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "teamsbot") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "teamsbot" "component" "teamsbot") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -28,6 +33,9 @@ spec:
           image: {{ printf "%s:%s" .Values.teamsbot.image.repository .Values.teamsbot.image.tag | quote }}
           imagePullPolicy: {{ .Values.teamsbot.image.pullPolicy }}
           env:
+{{- with (include "centaur.databaseTlsNodeEnv" (dict "root" $ "extraCa" "") | trim) }}
+{{ . | indent 12 }}
+{{- end }}
             - name: NODE_ENV
               value: production
             - name: PORT
@@ -59,8 +67,7 @@ spec:
             - name: TEAMSBOT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "teamsbot" "url" "session") | indent 18 }}
             - name: TEAMS_ALLOWED_TEAM_IDS
               value: {{ .Values.teamsbot.allowedTeamIds | quote }}
             - name: TEAMS_ALLOWED_CHANNEL_IDS
@@ -95,6 +102,14 @@ spec:
             runAsGroup: 1000
           resources:
 {{ toYaml .Values.teamsbot.resources | nindent 12 }}
+{{- with $dbTlsMount }}
+          volumeMounts:
+{{ . | indent 12 }}
+{{- end }}
+{{- with $dbTlsVolume }}
+      volumes:
+{{ . | indent 8 }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

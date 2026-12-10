@@ -1,4 +1,6 @@
 {{- if .Values.slackbotv2.enabled }}
+{{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
+{{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.slackbotv2.proactivity -}}
 {{- $proactivityRules := and $proactivity.enabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
@@ -66,6 +68,9 @@ spec:
         centaur.ai/metrics: slackbotv2
     spec:
       automountServiceAccountToken: false
+{{- with include "centaur.serviceAccountName" (dict "root" $ "key" "slackbotv2" "component" "slackbotv2") }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -78,6 +83,9 @@ spec:
 {{- if .Values.slackbotv2.extraCaCertificates }}
             - name: NODE_EXTRA_CA_CERTS
               value: /etc/centaur/ca/extra-ca-certificates.pem
+{{- end }}
+{{- with (include "centaur.databaseTlsNodeEnv" (dict "root" $ "extraCa" .Values.slackbotv2.extraCaCertificates) | trim) }}
+{{ . | indent 12 }}
 {{- end }}
             - name: PORT
               value: "3001"
@@ -105,8 +113,7 @@ spec:
             - name: SLACKBOTV2_DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "slackbotv2" "url" "session") | indent 18 }}
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -230,8 +237,11 @@ spec:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.slackbotv2.resources | nindent 12 }}
-{{- if or $proactivityRules .Values.slackbotv2.extraCaCertificates }}
+{{- if or $proactivityRules .Values.slackbotv2.extraCaCertificates $dbTlsMount }}
           volumeMounts:
+{{- with $dbTlsMount }}
+{{ . | indent 12 }}
+{{- end }}
 {{- if .Values.slackbotv2.extraCaCertificates }}
             - name: extra-ca-certificates
               mountPath: /etc/centaur/ca
@@ -243,6 +253,9 @@ spec:
               readOnly: true
 {{- end }}
       volumes:
+{{- with $dbTlsVolume }}
+{{ . | indent 8 }}
+{{- end }}
 {{- if .Values.slackbotv2.extraCaCertificates }}
         - name: extra-ca-certificates
           configMap:

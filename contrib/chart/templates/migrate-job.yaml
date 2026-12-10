@@ -7,14 +7,26 @@ Job and later steps do not run.
 
 With migrations.job.helmHook the Job (and its ServiceAccount and
 NetworkPolicy) run as a pre-install/pre-upgrade hook, so a release rolls out
-only after its migrations applied. Without it the Job is an ordinary release
-object, named per revision so an upgrade never patches a finished Job.
+only after its migrations applied; all three are deleted once the hook
+succeeds, so an uninstall leaves nothing behind (after a failed run they stay
+for inspection until the next run replaces them). Without it the Job, its
+ServiceAccount and its NetworkPolicy are ordinary release objects, and the
+Job's name ends in a hash of everything its pod is rendered from. A Job's pod
+template is immutable, so a changed image, argument or setting makes a new Job
+instead of a patch that would be refused. The release revision is not used
+for this: tools that render with `helm template` always see revision 1.
+
+Credentials: api-rs's `migrate` takes its URLs as flags only, so they reach it
+through `$(VAR)` expansion from the Secret and show in the container's
+process arguments. Keep the role's password out of the URLs and give it as
+`migrations.job.database.passwordKey` instead: it is then passed as PGPASSWORD
+and never appears in any argument. The brain and company-context read their
+URL from the environment.
 */ -}}
 {{- $job := .Values.migrations.job -}}
 {{- if $job.enabled }}
 {{- $root := . -}}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "migrate") -}}
-{{- $jobName := ternary $name (printf "%s-r%v" $name .Release.Revision | trunc 63 | trimSuffix "-") $job.helmHook -}}
 {{- $database := $job.database -}}
 {{- $secretName := required "migrations.job.database.existingSecretName is required when migrations.job.enabled=true" $database.existingSecretName -}}
 {{- $urlKey := default "DATABASE_URL" $database.urlKey -}}
@@ -24,25 +36,36 @@ object, named per revision so an upgrade never patches a finished Job.
 {{- $textSearch := include "centaur.databaseTextSearch" . -}}
 {{- $steps := $job.steps -}}
 {{- $saCreate := $job.serviceAccount.create -}}
+{{- if and $job.serviceAccount.annotations (not $saCreate) }}
+{{- fail "migrations.job.serviceAccount.annotations is set but migrations.job.serviceAccount.create is false: the chart only annotates an account it creates" }}
+{{- end }}
 {{- $saName := ternary (default $name $job.serviceAccount.name) (default "" $job.serviceAccount.name) $saCreate -}}
 {{- $hookAnnotations := dict -}}
 {{- $setupHookAnnotations := dict -}}
 {{- if $job.helmHook -}}
 {{- $weight := int (default -5 $job.hookWeight) -}}
 {{- $hookAnnotations = dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" (toString $weight) "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" -}}
-{{- $setupHookAnnotations = dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" (toString (sub $weight 1)) "helm.sh/hook-delete-policy" "before-hook-creation" -}}
+{{- /* Helm deletes hook-succeeded objects only after every hook of the event
+has finished, so these outlive the Job that needs them. */ -}}
+{{- $setupHookAnnotations = dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" (toString (sub $weight 1)) "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" -}}
 {{- end -}}
 {{- /* Each step: name, image, pullPolicy, args, env (a YAML list). */ -}}
 {{- $containers := list -}}
 {{- $sessionUrlEnv := printf "- name: DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" ($secretName | quote) ($urlKey | quote) -}}
-{{- $consoleUrlEnv := printf "- name: IRON_CONTROL_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s\n- name: IRON_CONTROL_DATABASE_NAME\n  value: %s" ($secretName | quote) ($consoleUrlKey | quote) ($console.database.name | quote) -}}
+{{- $consoleUrlOnlyEnv := printf "- name: IRON_CONTROL_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" ($secretName | quote) ($consoleUrlKey | quote) -}}
+{{- $consoleUrlEnv := printf "%s\n- name: IRON_CONTROL_DATABASE_NAME\n  value: %s" $consoleUrlOnlyEnv ($console.database.name | quote) -}}
 {{- if and .Values.apiRs.enabled $steps.apiRs.enabled }}
-{{- $args := list "migrate" "--database-url" "$(DATABASE_URL)" "--text-search" $textSearch -}}
-{{- $containers = append $containers (dict "name" "api-rs" "image" .Values.apiRs.image "args" (default $args $steps.apiRs.args) "env" $sessionUrlEnv) -}}
-{{- end }}
-{{- if and .Values.apiRs.enabled $steps.console.enabled }}
-{{- $args := required "migrations.job.steps.console.args is required when the console step is enabled: the api-rs command that migrates the Console database and exits" $steps.console.args -}}
-{{- $containers = append $containers (dict "name" "console" "image" .Values.apiRs.image "args" $args "env" (printf "%s\n%s" $sessionUrlEnv $consoleUrlEnv)) -}}
+{{- /*
+One command migrates everything a verify-only api-rs checks at start: the
+session database, the workflow queues and the Console database. `migrate`
+connects to each URL as given. The session URL names its database; the Console
+URL is a server URL like the services' (they pick the database with
+IRON_CONTROL_DATABASE_NAME), so PGDATABASE supplies console.database.name for
+a URL that has no database path.
+*/ -}}
+{{- $args := list "migrate" "--database-url" "$(DATABASE_URL)" "--text-search" $textSearch "--console-database-url" "$(IRON_CONTROL_DATABASE_URL)" -}}
+{{- $env := printf "%s\n%s\n- name: PGDATABASE\n  value: %s" $sessionUrlEnv $consoleUrlOnlyEnv ($console.database.name | quote) -}}
+{{- $containers = append $containers (dict "name" "api-rs" "image" .Values.apiRs.image "args" (default $args $steps.apiRs.args) "env" $env) -}}
 {{- end }}
 {{- if and .Values.brain.enabled $steps.brain.enabled }}
 {{- $env := $sessionUrlEnv -}}
@@ -52,7 +75,9 @@ object, named per revision so an upgrade never patches a finished Job.
 {{- $containers = append $containers (dict "name" "brain" "image" .Values.brain.image "args" (default (list "migrate") $steps.brain.args) "env" $env) -}}
 {{- end }}
 {{- if and $companyContext.enabled $steps.companyContext.enabled }}
-{{- $env := printf "%s\n- name: DATABASE_TEXT_SEARCH\n  value: %s\n%s" $sessionUrlEnv ($textSearch | quote) $consoleUrlEnv -}}
+{{- /* `centaur-company-context migrate` reads DATABASE_URL and
+DATABASE_TEXT_SEARCH from the environment and needs nothing else. */ -}}
+{{- $env := printf "%s\n- name: DATABASE_TEXT_SEARCH\n  value: %s" $sessionUrlEnv ($textSearch | quote) -}}
 {{- $containers = append $containers (dict "name" "company-context" "image" $companyContext.image "args" (default (list "migrate") $steps.companyContext.args) "env" $env) -}}
 {{- end }}
 {{- range $extra := $job.extraSteps }}
@@ -65,6 +90,14 @@ object, named per revision so an upgrade never patches a finished Job.
 {{- if not $containers }}
 {{- fail "migrations.job.enabled=true but no migration step is enabled" }}
 {{- end }}
+{{- $tlsEnv := include "centaur.databaseTlsEnv" $root | trim -}}
+{{- $tlsMount := include "centaur.databaseTlsVolumeMount" $root | trim -}}
+{{- $tlsVolume := include "centaur.databaseTlsVolume" $root | trim -}}
+{{- $jobName := $name -}}
+{{- if not $job.helmHook -}}
+{{- $specInputs := dict "containers" $containers "job" $job "saName" $saName "tlsEnv" $tlsEnv "tlsMount" $tlsMount "tlsVolume" $tlsVolume "imagePullSecrets" .Values.global.imagePullSecrets "containerSecurityContext" .Values.containerSecurityContext -}}
+{{- $jobName = printf "%s-%s" ($name | trunc 52 | trimSuffix "-") ($specInputs | toJson | sha256sum | trunc 10) -}}
+{{- end -}}
 {{- if $saCreate }}
 apiVersion: v1
 kind: ServiceAccount
@@ -187,10 +220,10 @@ spec:
 {{- end }}
             - name: RUST_LOG
               value: info
-{{- with (include "centaur.databaseTlsEnv" $root | trim) }}
+{{- with $tlsEnv }}
 {{ . | indent 12 }}
 {{- end }}
-          {{- with (include "centaur.databaseTlsVolumeMount" $root | trim) }}
+          {{- with $tlsMount }}
           volumeMounts:
 {{ . | indent 12 }}
           {{- end }}
@@ -199,7 +232,7 @@ spec:
           securityContext:
 {{ toYaml $root.Values.containerSecurityContext | indent 12 }}
 {{- end }}
-      {{- with (include "centaur.databaseTlsVolume" . | trim) }}
+      {{- with $tlsVolume }}
       volumes:
 {{ . | indent 8 }}
       {{- end }}
