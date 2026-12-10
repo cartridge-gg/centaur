@@ -2893,6 +2893,33 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_RESOURCES"
     )]
     resources_json: Option<String>,
+    /// Node selector of the per-sandbox proxy pods, as a JSON object of label
+    /// key/value pairs. Unset, they take the sandbox's
+    /// (`SESSION_SANDBOX_NODE_SELECTOR`); set, it replaces it, and empty or
+    /// `{}` gives them none. Lets operators schedule proxies apart from
+    /// sandboxes.
+    #[arg(
+        long = "kubernetes-iron-proxy-node-selector",
+        env = "KUBERNETES_IRON_PROXY_NODE_SELECTOR"
+    )]
+    iron_proxy_node_selector_json: Option<String>,
+    /// Tolerations of the per-sandbox proxy pods, as a JSON array in the
+    /// Kubernetes toleration shape. Unset, they take the sandbox's
+    /// (`SESSION_SANDBOX_TOLERATIONS`); set, it replaces them, and empty or
+    /// `[]` gives them none.
+    #[arg(
+        long = "kubernetes-iron-proxy-tolerations",
+        env = "KUBERNETES_IRON_PROXY_TOLERATIONS"
+    )]
+    iron_proxy_tolerations_json: Option<String>,
+    /// `runtimeClassName` of the per-sandbox proxy pods. Unset, they take the
+    /// sandbox's (`SESSION_SANDBOX_RUNTIME_CLASS_NAME`); set, it replaces it,
+    /// and empty gives them none (the cluster default).
+    #[arg(
+        long = "kubernetes-iron-proxy-runtime-class-name",
+        env = "KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME"
+    )]
+    iron_proxy_runtime_class_name: Option<String>,
     #[command(flatten)]
     ca: IronProxyCaArgs,
     #[command(flatten)]
@@ -2934,6 +2961,40 @@ struct IronProxyArgs {
 }
 
 impl IronProxyArgs {
+    /// `KUBERNETES_IRON_PROXY_NODE_SELECTOR`: `None` when unset (proxies take
+    /// the sandbox's), otherwise the proxies' own, empty for blank or `{}`.
+    /// Invalid input fails startup, as for the sandbox's.
+    fn node_selector(&self) -> Result<Option<BTreeMap<String, String>>, ServerError> {
+        let Some(raw) = self.iron_proxy_node_selector_json.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(Some(BTreeMap::new()));
+        }
+        serde_json::from_str(raw).map(Some).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "KUBERNETES_IRON_PROXY_NODE_SELECTOR must be a JSON object of string \
+                 key/value pairs: {error}"
+            ))
+        })
+    }
+
+    /// `KUBERNETES_IRON_PROXY_TOLERATIONS`: `None` when unset (proxies take
+    /// the sandbox's), otherwise the proxies' own, empty for blank or `[]`.
+    fn tolerations(&self) -> Result<Option<Vec<Toleration>>, ServerError> {
+        let Some(raw) = self.iron_proxy_tolerations_json.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        serde_json::from_str(raw).map(Some).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "KUBERNETES_IRON_PROXY_TOLERATIONS must be a JSON array of tolerations: {error}"
+            ))
+        })
+    }
+
     /// Fails at startup, not at the first sandbox, when SSH is misconfigured.
     fn ssh_config(&self) -> Result<Option<SshProxyConfig>, ServerError> {
         if !self.ssh_enabled {
@@ -2988,6 +3049,12 @@ impl IronProxyArgs {
         config.control_plane_namespace =
             non_empty(self.sandbox_control_plane_namespace.as_deref()).map(ToOwned::to_owned);
         config.ssh = self.ssh_config()?;
+        config.node_selector = self.node_selector()?;
+        config.tolerations = self.tolerations()?;
+        config.runtime_class_name = self
+            .iron_proxy_runtime_class_name
+            .as_deref()
+            .map(|name| non_empty(Some(name)).map(ToOwned::to_owned));
 
         self.source.apply_to_config(&mut config);
         config.fragments = harness_fragments;
@@ -5660,6 +5727,90 @@ mod tests {
         let ssh = on.ssh.expect("SSH enabled");
         assert!(!format!("{ssh:?}").contains("test-only-seed"));
         assert!(!on.extra_env.keys().any(|name| name.starts_with("IRON_SSH")));
+    }
+
+    #[test]
+    fn iron_proxy_placement_parses_from_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            ("KUBERNETES_IRON_PROXY_NODE_SELECTOR", r#"{"pool":"proxy"}"#),
+            (
+                "KUBERNETES_IRON_PROXY_TOLERATIONS",
+                r#"[{"key":"example.com/proxy","operator":"Exists","effect":"NoSchedule"}]"#,
+            ),
+            ("KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME", "runc"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--kubernetes-firewall-ca-secret-name",
+            "centaur-firewall-ca",
+            "--kubernetes-firewall-ca-key-secret-name",
+            "centaur-firewall-ca-key",
+        ])
+        .unwrap();
+
+        let config = args.sandbox.iron_proxy.to_config().unwrap();
+        assert_eq!(
+            config.node_selector,
+            Some(BTreeMap::from([("pool".to_owned(), "proxy".to_owned())]))
+        );
+        let tolerations = config.tolerations.expect("tolerations set");
+        assert_eq!(tolerations.len(), 1);
+        assert_eq!(tolerations[0].key.as_deref(), Some("example.com/proxy"));
+        assert_eq!(config.runtime_class_name, Some(Some("runc".to_owned())));
+        // The sandbox's own settings are untouched.
+        assert!(args.sandbox.node_selector().unwrap().is_empty());
+        assert!(args.sandbox.tolerations().unwrap().is_empty());
+        assert!(args.sandbox.runtime_class_name.is_none());
+    }
+
+    #[test]
+    fn iron_proxy_placement_inherits_unless_set_and_can_be_cleared() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--kubernetes-firewall-ca-secret-name",
+                "centaur-firewall-ca",
+                "--kubernetes-firewall-ca-key-secret-name",
+                "centaur-firewall-ca-key",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+
+        let unset = parse(&[]).sandbox.iron_proxy.to_config().unwrap();
+        assert!(unset.node_selector.is_none());
+        assert!(unset.tolerations.is_none());
+        assert!(unset.runtime_class_name.is_none());
+
+        for (selector, tolerations) in [("{}", "[]"), ("", "")] {
+            let cleared = parse(&[
+                "--kubernetes-iron-proxy-node-selector",
+                selector,
+                "--kubernetes-iron-proxy-tolerations",
+                tolerations,
+                "--kubernetes-iron-proxy-runtime-class-name",
+                "",
+            ])
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+            assert_eq!(cleared.node_selector, Some(BTreeMap::new()));
+            assert_eq!(cleared.tolerations, Some(Vec::new()));
+            assert_eq!(cleared.runtime_class_name, Some(None));
+        }
+
+        for invalid in [
+            &["--kubernetes-iron-proxy-node-selector", "[]"][..],
+            &["--kubernetes-iron-proxy-tolerations", "{}"][..],
+        ] {
+            assert!(parse(invalid).sandbox.iron_proxy.to_config().is_err());
+        }
     }
 
     #[test]

@@ -89,7 +89,9 @@ pub struct AgentSandboxConfig {
     pub container_security_context: Option<SecurityContext>,
     pub image_pull_policy: Option<String>,
     pub image_pull_secrets: Vec<String>,
-    /// Node steering for every sandbox pod **and** its paired iron-proxy pod.
+    /// Node steering for every sandbox pod **and** its paired iron-proxy pod
+    /// (`node_selector`, `tolerations` and `runtime_class_name` reach the
+    /// proxy unless [`IronProxyConfig`] sets the proxy's own).
     /// `Sandbox.spec.podTemplate.spec` already accepts `nodeSelector`,
     /// `tolerations`, and `runtimeClassName`; without wiring these through
     /// api-rs, chart values such as `sandbox.runtimeClassName` are inert

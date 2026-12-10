@@ -117,6 +117,23 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
+  # Placement of the per-sandbox proxy pods, apart from their sandboxes. Left
+  # unset (the default), proxies take sandbox.nodeSelector, sandbox.tolerations
+  # and sandbox.runtimeClassName. Each key set here replaces the sandbox value
+  # for the proxies only; set to an empty value ({}, [] or "") it gives them
+  # none. Lets operators schedule proxies apart from sandboxes, e.g. on another
+  # node pool or without the sandboxes' RuntimeClass. Takes effect only with an
+  # api-rs that reads KUBERNETES_IRON_PROXY_NODE_SELECTOR,
+  # KUBERNETES_IRON_PROXY_TOLERATIONS and
+  # KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME; otherwise proxies keep the
+  # sandbox placement.
+  # nodeSelector:
+  #   workload: centaur-proxy
+  # tolerations:
+  #   - key: centaur.ai/proxy
+  #     operator: Exists
+  #     effect: NoSchedule
+  # runtimeClassName: ""
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into

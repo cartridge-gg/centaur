@@ -132,7 +132,16 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "nodeSelector": {
+          "type": ["object", "null"],
+          "additionalProperties": { "type": "string" }
+        },
+        "tolerations": {
+          "type": ["array", "null"],
+          "items": { "type": "object" }
+        },
+        "runtimeClassName": { "type": ["string", "null"] }
       }
     },
     "toolServer": {
