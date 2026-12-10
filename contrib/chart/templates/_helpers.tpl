@@ -197,11 +197,16 @@ runtime, so the defaults are safe for repos that only carry some surfaces.
 {{- end -}}
 
 {{- define "centaur.infraSecretsChecksum" -}}
+{{- if include "centaur.secretFiles" . -}}
+{{- /* Files mode names no Secret to follow: mounted files change in place. */ -}}
+{{- dict "files" (include "centaur.secretFilePath" (dict "root" . "name" "")) | toJson | sha256sum -}}
+{{- else -}}
 {{- $envName := include "centaur.secretEnvName" . -}}
 {{- $caName := include "centaur.trustedCaSecretName" . -}}
 {{- $caKeyName := include "centaur.trustedCaKeySecretName" . -}}
 {{- $payload := dict "env" (include "centaur.secretResourceVersion" (dict "root" . "name" $envName)) "ca" (include "centaur.secretResourceVersion" (dict "root" . "name" $caName)) "caKey" (include "centaur.secretResourceVersion" (dict "root" . "name" $caKeyName)) -}}
 {{- toJson $payload | sha256sum -}}
+{{- end -}}
 {{- end -}}
 
 {{- /*
@@ -301,7 +306,7 @@ apiRs.enabled=false has none; fail rather than render a URL nothing answers.
 {{- if not .Values.apiRs.enabled -}}
 {{- fail "the Console is served by api-rs: this chart requires apiRs.enabled=true" -}}
 {{- end -}}
-{{- printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "api-rs")) .Values.apiRs.port -}}
+{{- printf "http://%s:%v" (include "centaur.serviceHost" (dict "root" . "name" (include "centaur.componentName" (dict "root" . "component" "api-rs")))) .Values.apiRs.port -}}
 {{- end -}}
 
 {{- /*
@@ -319,17 +324,29 @@ the logical database.
 {{- define "centaur.consoleDbWait" -}}
 {{- $root := .root -}}
 - name: {{ .name }}
-  image: {{ printf "%s:%s" $root.Values.postgres.image.repository $root.Values.postgres.image.tag | quote }}
+  image: {{ include "centaur.image" $root.Values.postgres.image | quote }}
   imagePullPolicy: {{ $root.Values.postgres.image.pullPolicy }}
   command:
     - /bin/sh
     - -ec
     - |
+{{- if include "centaur.secretFiles" $root }}
+      if [ ! -s "$CONSOLE_DATABASE_PASSWORD_FILE" ]; then
+        echo "CONSOLE_DATABASE_PASSWORD_FILE names a file that is missing or empty" >&2
+        exit 1
+      fi
+      PGPASSWORD="$(cat "$CONSOLE_DATABASE_PASSWORD_FILE")"
+      export PGPASSWORD
+{{- end }}
       until [ "$(psql "$CONSOLE_DATABASE_URL" -tAc "{{ .query }}")" = "t" ]; do
         echo "{{ .message }}"
         sleep 2
       done
   env:
+{{- if include "centaur.secretFiles" $root }}
+{{- $waitValues := include "centaur.serviceValues" (dict "root" $root "key" (required "centaur.consoleDbWait needs the calling service's values key when secrets.source=files" .key)) | fromYaml }}
+{{ include "centaur.databaseUrlFileEnv" (dict "root" $root "name" "CONSOLE_DATABASE_URL" "url" ($waitValues.database | default dict).consoleUrl "from" (printf "%s.database.consoleUrl" .key)) | indent 4 }}
+{{- else }}
     - name: CONSOLE_DATABASE_URL
       valueFrom:
         secretKeyRef:
@@ -339,14 +356,20 @@ the logical database.
           name: {{ include "centaur.secretEnvName" $root }}
           key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $root.Values.secretManager.envPrefix }}
 {{- end }}
+{{- end }}
     - name: PGDATABASE
       value: {{ .database | quote }}
 {{- with (include "centaur.databaseTlsEnv" $root | trim) }}
 {{ . | indent 4 }}
 {{- end }}
-{{- with (include "centaur.databaseTlsVolumeMount" $root | trim) }}
+{{- if or (include "centaur.databaseTlsVolumeMount" $root | trim) .extraVolumeMounts }}
   volumeMounts:
+{{- with (include "centaur.databaseTlsVolumeMount" $root | trim) }}
 {{ . | indent 4 }}
+{{- end }}
+{{- with .extraVolumeMounts }}
+{{ toYaml . | indent 4 }}
+{{- end }}
 {{- end }}
   securityContext:
 {{ toYaml $root.Values.containerSecurityContext | nindent 4 }}
@@ -359,7 +382,7 @@ the logical database.
 {{- end -}}
 
 {{- define "centaur.proxySyncUrl" -}}
-{{- printf "http://%s:%v" (include "centaur.proxySyncName" .) .Values.proxySync.port -}}
+{{- printf "http://%s:%v" (include "centaur.serviceHost" (dict "root" . "name" (include "centaur.proxySyncName" .))) .Values.proxySync.port -}}
 {{- end -}}
 
 {{- /*
@@ -444,7 +467,10 @@ All three render nothing while sslMode and caSecretName are empty.
 - name: PGSSLMODE
   value: {{ $tls.sslMode | quote }}
 {{- end }}
-{{- if $tls.caSecretName }}
+{{- if and $tls.caSecretName $tls.caConfigMapName }}
+{{- fail "externalDatabase.tls.caSecretName and externalDatabase.tls.caConfigMapName are both set: give the database CA once" }}
+{{- end }}
+{{- if or $tls.caSecretName $tls.caConfigMapName }}
 - name: PGSSLROOTCERT
   value: {{ include "centaur.databaseTlsCaPath" . | quote }}
 {{- end }}
@@ -464,7 +490,7 @@ empty).
 {{- define "centaur.databaseTlsNodeEnv" -}}
 {{- $tls := .root.Values.externalDatabase.tls | default dict -}}
 {{- include "centaur.databaseTlsEnv" .root }}
-{{- if and $tls.caSecretName (not .extraCa) }}
+{{- if and (or $tls.caSecretName $tls.caConfigMapName) (not .extraCa) }}
 - name: NODE_EXTRA_CA_CERTS
   value: {{ include "centaur.databaseTlsCaPath" .root | quote }}
 {{- end }}
@@ -472,7 +498,7 @@ empty).
 
 {{- define "centaur.databaseTlsVolumeMount" -}}
 {{- $tls := .Values.externalDatabase.tls | default dict -}}
-{{- if $tls.caSecretName }}
+{{- if or $tls.caSecretName $tls.caConfigMapName }}
 - name: database-ca
   mountPath: {{ trimSuffix "/" (default "/etc/centaur/database-ca" $tls.mountPath) | quote }}
   readOnly: true
@@ -482,9 +508,17 @@ empty).
 {{- define "centaur.databaseTlsVolume" -}}
 {{- $tls := .Values.externalDatabase.tls | default dict -}}
 {{- if $tls.caSecretName }}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" true "what" "externalDatabase.tls.caSecretName (use externalDatabase.tls.caConfigMapName)") }}
 - name: database-ca
   secret:
     secretName: {{ $tls.caSecretName | quote }}
+    items:
+      - key: {{ default "ca.crt" $tls.caSecretKey | quote }}
+        path: {{ default "ca.crt" $tls.caSecretKey | quote }}
+{{- else if $tls.caConfigMapName }}
+- name: database-ca
+  configMap:
+    name: {{ $tls.caConfigMapName | quote }}
     items:
       - key: {{ default "ca.crt" $tls.caSecretKey | quote }}
         path: {{ default "ca.crt" $tls.caSecretKey | quote }}
@@ -525,5 +559,218 @@ accounts). Params: root, key, component.
 {{- default (include "centaur.componentName" (dict "root" .root "component" .component)) $serviceAccount.name -}}
 {{- else -}}
 {{- $serviceAccount.name | default "" -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+An image reference. `image.digest` (sha256:<64 hex>) pins the image by
+content and wins over the tag: `repository@sha256:...`. Without it the
+reference is `repository:tag`. Param: the image values (repository, tag,
+digest).
+*/ -}}
+{{- define "centaur.image" -}}
+{{- if .digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString .digest)) -}}
+{{- fail (printf "image.digest %q for %s is not sha256:<64 lowercase hex characters>" (toString .digest) .repository) -}}
+{{- end -}}
+{{- printf "%s@%s" .repository .digest -}}
+{{- else -}}
+{{- printf "%s:%s" .repository .tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The namespace sandboxes, their proxies and the objects api-rs creates for
+them live in: `sandbox.namespace`, or the release namespace when it is empty.
+*/ -}}
+{{- define "centaur.sandboxNamespace" -}}
+{{- default .Release.Namespace .Values.sandbox.namespace -}}
+{{- end -}}
+
+{{- /* "true" when sandboxes run in a namespace other than the release's. */ -}}
+{{- define "centaur.sandboxNamespaceSplit" -}}
+{{- if ne (include "centaur.sandboxNamespace" .) .Release.Namespace -}}true{{- end -}}
+{{- end -}}
+
+{{- /*
+The host a pod dials a control-plane Service at. Sandboxes and their proxies
+are handed these, so when they run in a namespace of their own the name is
+qualified with the release namespace; otherwise it is the bare Service name,
+as before. Params: root, name (the Service name).
+*/ -}}
+{{- define "centaur.serviceHost" -}}
+{{- if include "centaur.sandboxNamespaceSplit" .root -}}
+{{- printf "%s.%s.svc" .name .root.Release.Namespace -}}
+{{- else -}}
+{{- .name -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+`metadata.namespace` for an object that belongs with the sandboxes. Renders
+nothing while sandboxes share the release namespace. Param: root.
+*/ -}}
+{{- define "centaur.sandboxNamespaceMetadata" -}}
+{{- if include "centaur.sandboxNamespaceSplit" . }}
+  namespace: {{ include "centaur.sandboxNamespace" . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+The namespaceSelector line of a NetworkPolicy peer that selects pods across
+the control-plane/sandbox boundary. Renders nothing while both share the
+release namespace. Params: root, namespace, indent.
+*/ -}}
+{{- define "centaur.crossNamespaceSelector" -}}
+{{- if include "centaur.sandboxNamespaceSplit" .root }}
+{{ printf "namespaceSelector:\n  matchLabels:\n    kubernetes.io/metadata.name: %s" (.namespace | quote) | indent (int .indent) }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+Postgres egress for a policy rendered in the sandbox namespace. Same as
+centaur.postgresEgress, except that an in-cluster database selected without
+a namespace (the bundled Postgres, or externalDatabase.podSelector alone) is
+matched in the release namespace, where it runs.
+*/ -}}
+{{- define "centaur.postgresEgressFromSandbox" -}}
+{{- $root := . -}}
+{{- $external := $root.Values.externalDatabase -}}
+{{- if not (include "centaur.sandboxNamespaceSplit" $root) -}}
+{{- include "centaur.postgresEgress" $root -}}
+{{- else if $root.Values.postgres.enabled -}}
+- to:
+    - podSelector:
+        matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" $root "component" "postgres") | indent 10 }}
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $root.Release.Namespace | quote }}
+  ports:
+    - protocol: TCP
+      port: 5432
+{{- else if and $external.podSelector (not $external.namespace) -}}
+{{- include "centaur.postgresEgress" (dict "Values" (mergeOverwrite (deepCopy $root.Values) (dict "externalDatabase" (dict "namespace" $root.Release.Namespace))) "Release" $root.Release "Chart" $root.Chart) -}}
+{{- else -}}
+{{- include "centaur.postgresEgress" $root -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Where secrets come from. `secrets.source: kubernetes` (the default) reads
+them from Kubernetes Secrets with secretKeyRef and envFrom, as before.
+`secrets.source: files` renders no Secret, secretKeyRef or envFrom: every
+secret variable X becomes X_FILE, the path of a file under
+`secrets.filesMountPath` named after the variable, and every database URL
+becomes a plain password-less value beside <NAME>_PASSWORD_FILE. The files
+come from volumes the operator adds to each workload with `extraVolumes` and
+`extraVolumeMounts` (for example a CSI secrets-store volume per
+ServiceAccount). Renders "true" in files mode.
+*/ -}}
+{{- define "centaur.secretFiles" -}}
+{{- $source := default "kubernetes" (.Values.secrets | default dict).source -}}
+{{- if not (has $source (list "kubernetes" "files")) -}}
+{{- fail (printf "secrets.source=%q is not one of kubernetes, files" (toString $source)) -}}
+{{- end -}}
+{{- if eq $source "files" -}}true{{- end -}}
+{{- end -}}
+
+{{- /* Path of the file holding a secret. Params: root, name (the variable). */ -}}
+{{- define "centaur.secretFilePath" -}}
+{{- printf "%s/%s" (trimSuffix "/" (default "/var/run/secrets/centaur" (.root.Values.secrets | default dict).filesMountPath)) .name -}}
+{{- end -}}
+
+{{- /* The X_FILE variable for secret variable X. Params: root, name. */ -}}
+{{- define "centaur.secretFileEnv" -}}
+- name: {{ .name }}_FILE
+  value: {{ include "centaur.secretFilePath" . | quote }}
+{{- end -}}
+
+{{- /*
+A secret variable read from the shared secretManager Secret, or in files mode
+its X_FILE. Params: root, name (the variable the service reads), key (the
+Secret key without the prefix; defaults to name), optional. An optional
+variable renders in files mode only when `secrets.optionalFiles` lists it: a
+file variable that points at nothing stops the service.
+*/ -}}
+{{- define "centaur.sharedSecretEnv" -}}
+{{- if include "centaur.secretFiles" .root -}}
+{{- if or (not .optional) (has .name ((.root.Values.secrets | default dict).optionalFiles | default list)) -}}
+{{ include "centaur.secretFileEnv" . }}
+{{- end -}}
+{{- else -}}
+- name: {{ .name }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "centaur.secretEnvName" .root }}
+      key: {{ printf "%s%s" .root.Values.secretManager.envPrefix (default .name .key) }}
+{{- if .optional }}
+      optional: true
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+A database URL without a password, and the file its password is read from:
+NAME_URL beside NAME_PASSWORD_FILE. Params: root, name (the URL variable),
+url (the value), from (the values path it comes from, for messages).
+*/ -}}
+{{- define "centaur.databaseUrlFileEnv" -}}
+{{- $url := required (printf "%s is required when secrets.source=files: the database URL without a password" .from) .url | toString -}}
+{{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/?#@]*:[^/?#@]*@" $url -}}
+{{- fail (printf "%s carries a password: with secrets.source=files the password is read from a file and the URL must not hold one" .from) -}}
+{{- end -}}
+- name: {{ .name }}
+  value: {{ $url | quote }}
+- name: {{ trimSuffix "_URL" .name }}_PASSWORD_FILE
+  value: {{ include "centaur.secretFilePath" (dict "root" .root "name" (printf "%s_PASSWORD" (trimSuffix "_URL" .name))) | quote }}
+{{- end -}}
+
+{{- /*
+A service's database URL variable: from its Secret (centaur.databaseUrlSecretRef)
+or, in files mode, `<key>.database.url` / `<key>.database.consoleUrl` beside
+the password file. Params: root, key, url ("session" or "console"), name (the
+variable).
+*/ -}}
+{{- define "centaur.databaseUrlEnv" -}}
+{{- if include "centaur.secretFiles" .root -}}
+{{- $values := include "centaur.serviceValues" . | fromYaml -}}
+{{- $database := $values.database | default dict -}}
+{{- $isConsole := eq (default "session" .url) "console" -}}
+{{- include "centaur.rejectInFilesMode" (dict "root" .root "set" $database.existingSecretName "what" (printf "%s.database.existingSecretName (use %s.database.url and consoleUrl)" .key .key)) -}}
+{{- include "centaur.databaseUrlFileEnv" (dict "root" .root "name" .name "url" (ternary $database.consoleUrl $database.url $isConsole) "from" (printf "%s.database.%s" .key (ternary "consoleUrl" "url" $isConsole))) -}}
+{{- else -}}
+- name: {{ .name }}
+  valueFrom:
+    secretKeyRef:
+{{ include "centaur.databaseUrlSecretRef" . | indent 6 }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Fail when a value that needs a Kubernetes Secret is set in files mode.
+Params: root, set (the value), what (its name and what to do instead).
+*/ -}}
+{{- define "centaur.rejectInFilesMode" -}}
+{{- if and (include "centaur.secretFiles" .root) .set -}}
+{{- fail (printf "%s cannot be used with secrets.source=files: it reads a Kubernetes Secret" .what) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+runtimeClassName and priorityClassName for a chart-managed workload, beside
+centaur.podScheduling. Params: values, indent, skipPriority (for a workload
+that already renders its priorityClassName).
+*/ -}}
+{{- define "centaur.podClasses" -}}
+{{- $values := .values -}}
+{{- $indent := .indent -}}
+{{- with $values.runtimeClassName -}}
+{{- printf "runtimeClassName: %s" (. | quote) | nindent $indent }}
+{{- end -}}
+{{- if not .skipPriority -}}
+{{- with $values.priorityClassName -}}
+{{- printf "priorityClassName: %s" (. | quote) | nindent $indent }}
+{{- end -}}
 {{- end -}}
 {{- end -}}

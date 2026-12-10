@@ -44,6 +44,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 The controller image reference.
 */}}
 {{- define "agent-sandbox.image" -}}
+{{- if .Values.image.digest }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" (toString .Values.image.digest)) }}
+{{- fail (printf "image.digest %q is not sha256:<64 lowercase hex characters>" (toString .Values.image.digest)) }}
+{{- end }}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else }}
 {{- $tag := required "image.tag is required" .Values.image.tag }}
 {{- printf "%s:%s" .Values.image.repository $tag }}
+{{- end }}
 {{- end }}

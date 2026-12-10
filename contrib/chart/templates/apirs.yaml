@@ -3,10 +3,30 @@
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $mcpPublicUrl := default .Values.slackbotv2.mcpPublicUrl .Values.apiRs.mcpPublicUrl -}}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
-{{- $apiRsServiceAccountName := default $apiRsName (.Values.apiRs.serviceAccount | default dict).name -}}
+{{- $apiRsServiceAccount := .Values.apiRs.serviceAccount | default dict -}}
+{{- $apiRsServiceAccountName := default $apiRsName $apiRsServiceAccount.name -}}
+{{- /* apiRs.serviceAccount.create=false leaves the account to the operator:
+the chart still binds the sandbox-manager Role to it and runs api-rs as it. */ -}}
+{{- $apiRsServiceAccountCreate := ne (toString $apiRsServiceAccount.create) "false" -}}
+{{- if and $apiRsServiceAccount.annotations (not $apiRsServiceAccountCreate) -}}
+{{- fail "apiRs.serviceAccount.annotations is set but apiRs.serviceAccount.create is false: the chart only annotates an account it creates" -}}
+{{- end -}}
+{{- $secretFiles := include "centaur.secretFiles" . -}}
+{{- $sandboxNamespace := include "centaur.sandboxNamespace" . -}}
+{{- $sandboxNamespaceSplit := include "centaur.sandboxNamespaceSplit" . -}}
+{{- /* Service hosts handed to sandboxes and their proxies: qualified with the
+release namespace when sandboxes run in a namespace of their own. */ -}}
+{{- $apiRsHost := include "centaur.serviceHost" (dict "root" . "name" $apiRsName) -}}
+{{- $companyContextHost := include "centaur.serviceHost" (dict "root" . "name" (include "centaur.componentName" (dict "root" . "component" "company-context"))) -}}
+{{- $databaseRoute := ne (toString .Values.ironProxy.databaseRoute) "false" -}}
+{{- $extraVolumes := .Values.apiRs.extraVolumes -}}
+{{- $extraVolumeMounts := .Values.apiRs.extraVolumeMounts -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
 {{- $repoCacheUsePvc := eq $repoCacheStorageType "persistentVolumeClaim" -}}
 {{- $repoCachePvcName := include "centaur.repoCachePvcName" . -}}
+{{- if and $sandboxNamespaceSplit .Values.repoCache.enabled $repoCacheUsePvc -}}
+{{- fail "repoCache.storage.type=persistentVolumeClaim cannot be used with sandbox.namespace: sandboxes mount the repo cache, and a PersistentVolumeClaim cannot be mounted from another namespace" -}}
+{{- end -}}
 {{- $reposPath := .Values.sandbox.reposPath | default (ternary .Values.repoCache.hostPath "" .Values.repoCache.enabled) -}}
 {{- $overlaySources := include "centaur.overlaySources" . | fromJsonArray -}}
 {{- $toolSources := list -}}
@@ -75,7 +95,7 @@ tool sources, which would import workflows from a tools-only overlay. */ -}}
 {{- $workflowHostEnv := list -}}
 {{- if $companyContext.enabled -}}
 {{- /* Workflows that write custom documents (e.g. overlay ingest workflows) need the company-context API URL. */ -}}
-{{- $companyContextApiUrl := get .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL" | default (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port) -}}
+{{- $companyContextApiUrl := get .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL" | default (printf "http://%s:%v" $companyContextHost $companyContext.port) -}}
 {{- $workflowHostEnv = append $workflowHostEnv (dict "name" "COMPANY_CONTEXT_API_URL" "value" $companyContextApiUrl) -}}
 {{- end -}}
 {{- $workflowHostPassthroughNames := list -}}
@@ -91,6 +111,7 @@ tool sources, which would import workflows from a tools-only overlay. */ -}}
 {{- end -}}
 {{- end -}}
 {{- $workflowHostPassthroughNames = uniq $workflowHostPassthroughNames -}}
+{{- if $apiRsServiceAccountCreate }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -102,10 +123,12 @@ metadata:
 {{ toYaml . | indent 4 }}
 {{- end }}
 ---
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-sandbox-manager") }}
+{{- include "centaur.sandboxNamespaceMetadata" . }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
 rules:
@@ -144,11 +167,15 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-sandbox-manager") }}
+{{- include "centaur.sandboxNamespaceMetadata" . }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
 subjects:
   - kind: ServiceAccount
     name: {{ $apiRsServiceAccountName }}
+{{- if $sandboxNamespaceSplit }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -188,20 +215,14 @@ spec:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" .Values.apiRs "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.apiRs "indent" 6 "skipPriority" true) }}
       containers:
         - name: api-rs
-          image: {{ printf "%s:%s" .Values.apiRs.image.repository .Values.apiRs.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.apiRs.image | quote }}
           imagePullPolicy: {{ .Values.apiRs.image.pullPolicy }}
           env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "apiRs" "url" "session") | indent 18 }}
-            - name: CENTAUR_JWT_SIGNING_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" .Values.secretManager.envPrefix }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "apiRs" "url" "session" "name" "DATABASE_URL") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_JWT_SIGNING_SECRET") | indent 12 }}
 {{- range $ingress := list
   (dict "enabled" .Values.slackbotv2.enabled "key" "SLACKBOT_API_KEY")
   (dict "enabled" .Values.discordbot.enabled "key" "DISCORDBOT_API_KEY")
@@ -210,21 +231,14 @@ spec:
   (dict "enabled" .Values.teamsbot.enabled "key" "TEAMSBOT_API_KEY")
 }}
 {{- if $ingress.enabled }}
-            - name: {{ $ingress.key }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" $ }}
-                  key: {{ printf "%s%s" $.Values.secretManager.envPrefix $ingress.key }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" $ingress.key) | indent 12 }}
 {{- end }}
 {{- end }}
             - name: BIND_ADDR
               value: {{ printf "0.0.0.0:%v" .Values.apiRs.port | quote }}
-            - name: SLACK_BOT_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sSLACK_BOT_TOKEN" .Values.secretManager.envPrefix }}
-                  optional: true
+{{- with (include "centaur.sharedSecretEnv" (dict "root" $ "name" "SLACK_BOT_TOKEN" "optional" true)) }}
+{{ . | indent 12 }}
+{{- end }}
 {{- if $mcpPublicUrl }}
             - name: CENTAUR_MCP_PUBLIC_URL
               value: {{ $mcpPublicUrl | quote }}
@@ -244,21 +258,9 @@ spec:
             # session-cookie and SSO keys from with its own PBKDF2 labels.
             # Rotating it signs every browser out. The AR encryption keys decrypt
             # existing records; never rotate them in place.
-            - name: CONSOLE_SESSION_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_SECRET_KEY_BASE" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CONSOLE_SESSION_SECRET" "key" "IRON_CONTROL_SECRET_KEY_BASE") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY" "key" "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT" "key" "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT") | indent 12 }}
             - name: CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED
               value: {{ $console.passwordLoginEnabled | quote }}
             - name: CENTAUR_CONSOLE_API_CLIENTS_ENABLED
@@ -270,44 +272,20 @@ spec:
 {{- if $console.googleOauth.enabled }}
             # Google console sign-in secrets still use their legacy
             # IRON_CONTROL_* keys in the shared Secret.
-            - name: CENTAUR_CONSOLE_GOOGLE_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_GOOGLE_CLIENT_ID" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_GOOGLE_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_GOOGLE_CLIENT_SECRET" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_GOOGLE_CLIENT_ID" "key" "IRON_CONTROL_GOOGLE_CLIENT_ID") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_GOOGLE_CLIENT_SECRET" "key" "IRON_CONTROL_GOOGLE_CLIENT_SECRET") | indent 12 }}
 {{- end }}
 {{- if $console.slackOauth.enabled }}
-            - name: CENTAUR_CONSOLE_SLACK_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sCENTAUR_CONSOLE_SLACK_CLIENT_ID" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_SLACK_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sCENTAUR_CONSOLE_SLACK_CLIENT_SECRET" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_SLACK_CLIENT_ID") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_SLACK_CLIENT_SECRET") | indent 12 }}
 {{- end }}
 {{- if $console.oktaOauth.enabled }}
             - name: CENTAUR_CONSOLE_OKTA_ISSUER
               value: {{ required "console.oktaOauth.issuer is required when Okta OAuth is enabled" $console.oktaOauth.issuer | quote }}
             - name: CENTAUR_CONSOLE_OKTA_TOKEN_ENDPOINT_AUTH_METHOD
               value: {{ $console.oktaOauth.tokenEndpointAuthMethod | quote }}
-            - name: CENTAUR_CONSOLE_OKTA_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sCENTAUR_CONSOLE_OKTA_CLIENT_ID" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_OKTA_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sCENTAUR_CONSOLE_OKTA_CLIENT_SECRET" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_OKTA_CLIENT_ID") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_OKTA_CLIENT_SECRET") | indent 12 }}
 {{- end }}
 {{- if ne (include "centaur.migrateOnStart" (dict "root" . "key" "apiRs")) "true" }}
             # Migrations run as a separate step (`centaur-api-server migrate`);
@@ -324,16 +302,8 @@ spec:
             # The initial Console admin, created when the Console database has no
             # operators. Operators create their API keys on the Console's API Keys
             # page; api-rs itself writes as the Console system user.
-            - name: CENTAUR_CONSOLE_INITIAL_USER_EMAIL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_INITIAL_USER_EMAIL" .Values.secretManager.envPrefix }}
-            - name: CENTAUR_CONSOLE_INITIAL_USER_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sIRON_CONTROL_INITIAL_USER_PASSWORD" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_INITIAL_USER_EMAIL" "key" "IRON_CONTROL_INITIAL_USER_EMAIL") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "CENTAUR_CONSOLE_INITIAL_USER_PASSWORD" "key" "IRON_CONTROL_INITIAL_USER_PASSWORD") | indent 12 }}
 {{- if not (hasKey .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH") }}
             - name: DATABASE_TEXT_SEARCH
               value: {{ ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled | quote }}
@@ -487,14 +457,21 @@ spec:
               value: {{ .Values.apiRs.activitySummary.progressUpdates.intervalSecs | quote }}
 {{- end }}
             - name: SESSION_SANDBOX_K8S_NAMESPACE
+              value: {{ $sandboxNamespace | quote }}
+{{- if $sandboxNamespaceSplit }}
+            # Sandboxes run in a namespace of their own: the per-sandbox
+            # NetworkPolicies select this control plane's pods with a namespace
+            # selector for the release namespace.
+            - name: KUBERNETES_CONTROL_PLANE_NAMESPACE
               value: {{ .Release.Namespace | quote }}
+{{- end }}
             - name: SESSION_SANDBOX_IMAGE
-              value: {{ printf "%s:%s" .Values.sandbox.image.repository .Values.sandbox.image.tag | quote }}
+              value: {{ include "centaur.image" .Values.sandbox.image | quote }}
             - name: SESSION_SANDBOX_IMAGE_PULL_POLICY
               value: {{ .Values.sandbox.image.pullPolicy | quote }}
 {{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_CODEMODE_IMAGE") }}
             - name: CENTAUR_CODEMODE_IMAGE
-              value: {{ printf "%s:%s" .Values.codemode.image.repository .Values.codemode.image.tag | quote }}
+              value: {{ include "centaur.image" .Values.codemode.image | quote }}
 {{- end }}
 {{- if .Values.sandbox.stateVolume.enabled }}
             - name: SESSION_SANDBOX_STATE_VOLUME_ENABLED
@@ -561,7 +538,7 @@ spec:
 {{- end }}
             # Sandboxes call back into this control plane via the in-cluster Service.
             - name: SESSION_SANDBOX_CENTAUR_API_URL
-              value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
+              value: {{ printf "http://%s:%v" $apiRsHost .Values.apiRs.port | quote }}
 {{- if $reposPath }}
             - name: REPOS_PATH
               value: {{ $reposPath | quote }}
@@ -571,11 +548,17 @@ spec:
 {{- end }}
 {{- end }}
             - name: KUBERNETES_IRON_PROXY_IMAGE
-              value: {{ printf "%s:%s" .Values.ironProxy.image.repository .Values.ironProxy.image.tag | quote }}
+              value: {{ include "centaur.image" .Values.ironProxy.image | quote }}
             - name: KUBERNETES_IRON_PROXY_IMAGE_PULL_POLICY
               value: {{ .Values.ironProxy.image.pullPolicy | quote }}
             - name: KUBERNETES_IRON_PROXY_UPSTREAM_DENY_CIDRS
               value: {{ join "," .Values.ironProxy.upstreamDenyCidrs | quote }}
+{{- if not $databaseRoute }}
+            # ironProxy.databaseRoute=false: per-sandbox proxies get no Postgres
+            # listener and no route to any database.
+            - name: KUBERNETES_IRON_PROXY_DATABASE_ROUTE
+              value: "false"
+{{- else }}
             # Per-sandbox iron-proxies forward the tool-server sidecar's pool to
             # the core database; allow them to reach it and no other in-cluster
             # Postgres.
@@ -586,6 +569,10 @@ spec:
 {{- end }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR
               value: {{ join "," $databasePodLabels | quote }}
+{{- if $sandboxNamespaceSplit }}
+            - name: KUBERNETES_IRON_PROXY_DATABASE_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+{{- end }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_PORT
               value: "5432"
 {{- else if or .Values.externalDatabase.cidrs .Values.externalDatabase.podSelector }}
@@ -600,13 +587,24 @@ spec:
 {{- end }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR
               value: {{ join "," $databasePodLabels | quote }}
-{{- with $.Values.externalDatabase.namespace }}
+{{- with (default (ternary $.Release.Namespace "" (not (empty $sandboxNamespaceSplit))) $.Values.externalDatabase.namespace) }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_NAMESPACE
               value: {{ . | quote }}
 {{- end }}
 {{- end }}
             - name: KUBERNETES_IRON_PROXY_DATABASE_PORT
               value: {{ .Values.externalDatabase.port | quote }}
+{{- end }}
+{{- end }}
+{{- if eq (toString .Values.ironProxy.clusterDnsEgress) "false" }}
+            # ironProxy.clusterDnsEgress=false: the per-sandbox NetworkPolicies
+            # carry no cluster-DNS rule; a policy of the operator's grants DNS.
+            - name: KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS
+              value: "false"
+{{- end }}
+{{- with .Values.ironProxy.serviceAccountName }}
+            - name: KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME
+              value: {{ . | quote }}
 {{- end }}
 {{- if and .Values.ironProxy.resources (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_RESOURCES")) }}
             - name: KUBERNETES_IRON_PROXY_RESOURCES
@@ -620,11 +618,13 @@ spec:
               value: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
             - name: KUBERNETES_FIREWALL_CA_KEY_SECRET_KEY
               value: {{ .Values.firewall.existingCaKeySecretKey | default "ca-key.pem" | quote }}
+{{- if not $secretFiles }}
             - name: KUBERNETES_SECRET_ENV_NAME
               value: {{ include "centaur.secretEnvName" . | quote }}
 {{- if .Values.secrets.bootstrapSecretName }}
             - name: KUBERNETES_BOOTSTRAP_SECRET_NAME
               value: {{ .Values.secrets.bootstrapSecretName | quote }}
+{{- end }}
 {{- end }}
             # Lets the per-sandbox iron-proxy NetworkPolicies target this control
             # plane's pods (callback + postgres-listener access).
@@ -635,7 +635,7 @@ spec:
 {{- if $companyContext.enabled }}
             # Sandboxes call the company-context query API through their proxy.
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_URL
-              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port | quote }}
+              value: {{ printf "http://%s:%v" $companyContextHost $companyContext.port | quote }}
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_POD_LABEL_SELECTOR
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=company-context" (include "centaur.name" .) .Release.Name | quote }}
 {{- end }}
@@ -692,7 +692,7 @@ copies in source order (later roots shadow earlier ones). */}}
 {{- end }}
 {{- if and $companyContext.enabled (not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL")) }}
 {{- /* The company_context Code Mode connector and `slack search` call this query API through the proxy. */}}
-{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port)) }}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" $companyContextHost $companyContext.port)) }}
 {{- end }}
 {{- if .Values.codex.customProviders }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CODEX_CUSTOM_PROVIDERS" "value" (.Values.codex.customProviders | toJson)) }}
@@ -725,10 +725,7 @@ copies in source order (later roots shadow earlier ones). */}}
             # Principals and their effective config are read from the console
             # database directly, in read-only sessions. The scheduled-task
             # scheduler also claims and updates scheduled_tasks rows there.
-            - name: IRON_CONTROL_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "apiRs" "url" "console") | indent 18 }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "apiRs" "url" "console" "name" "IRON_CONTROL_DATABASE_URL") | indent 12 }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
 {{- if and .Values.toolServer.enabled (not .Values.toolServer.repo) (eq (len $toolSources) 0) }}
@@ -772,7 +769,7 @@ copies in source order (later roots shadow earlier ones). */}}
 {{- end }}
 {{- end }}
             - name: KUBERNETES_TOOLS_RUNNER_IMAGE
-              value: {{ printf "%s:%s" (default .Values.sandbox.image.repository .Values.toolServer.runnerImage.repository) (default .Values.sandbox.image.tag .Values.toolServer.runnerImage.tag) | quote }}
+              value: {{ include "centaur.image" (dict "repository" (default .Values.sandbox.image.repository .Values.toolServer.runnerImage.repository) "tag" (default .Values.sandbox.image.tag .Values.toolServer.runnerImage.tag) "digest" (ternary .Values.toolServer.runnerImage.digest .Values.sandbox.image.digest (or (not (empty .Values.toolServer.runnerImage.repository)) (not (empty .Values.toolServer.runnerImage.digest))))) | quote }}
             - name: KUBERNETES_TOOLS_RUNNER_IMAGE_PULL_POLICY
               value: {{ default .Values.sandbox.image.pullPolicy .Values.toolServer.runnerImage.pullPolicy | quote }}
 {{- if and .Values.toolServer.githubToken.existingSecretName (not $toolsUseRepoCache) }}
@@ -792,12 +789,14 @@ copies in source order (later roots shadow earlier ones). */}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if not $secretFiles }}
           envFrom:
             - secretRef:
                 name: {{ include "centaur.secretEnvName" . }}
 {{- if and (eq .Values.ironProxy.secretSource "onepassword") .Values.secrets.bootstrapSecretName }}
             - secretRef:
                 name: {{ .Values.secrets.bootstrapSecretName | quote }}
+{{- end }}
 {{- end }}
           ports:
             - containerPort: {{ .Values.apiRs.port }}
@@ -829,10 +828,13 @@ copies in source order (later roots shadow earlier ones). */}}
 {{ toYaml .Values.apiRs.resources | nindent 12 }}
 {{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
 {{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
-{{- if or $useOverlayRepoCache $dbTlsMount }}
+{{- if or $useOverlayRepoCache $dbTlsMount $extraVolumeMounts }}
           volumeMounts:
 {{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with $extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
 {{- end }}
 {{- end }}
 {{- if $useOverlayRepoCache }}
@@ -840,10 +842,13 @@ copies in source order (later roots shadow earlier ones). */}}
               mountPath: {{ .Values.repoCache.hostPath | quote }}
               readOnly: true
 {{- end }}
-{{- if or $useOverlayRepoCache $dbTlsVolume }}
+{{- if or $useOverlayRepoCache $dbTlsVolume $extraVolumes }}
       volumes:
 {{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with $extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- end }}
 {{- if $useOverlayRepoCache }}

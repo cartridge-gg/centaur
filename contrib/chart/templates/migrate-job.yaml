@@ -28,7 +28,12 @@ URL from the environment.
 {{- $root := . -}}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "migrate") -}}
 {{- $database := $job.database -}}
-{{- $secretName := required "migrations.job.database.existingSecretName is required when migrations.job.enabled=true" $database.existingSecretName -}}
+{{- $secretFiles := include "centaur.secretFiles" . -}}
+{{- include "centaur.rejectInFilesMode" (dict "root" . "set" $database.existingSecretName "what" "migrations.job.database.existingSecretName (use migrations.job.database.url and consoleUrl)") -}}
+{{- $secretName := "" -}}
+{{- if not $secretFiles -}}
+{{- $secretName = required "migrations.job.database.existingSecretName is required when migrations.job.enabled=true" $database.existingSecretName -}}
+{{- end -}}
 {{- $urlKey := default "DATABASE_URL" $database.urlKey -}}
 {{- $consoleUrlKey := default "IRON_CONTROL_DATABASE_URL" $database.consoleUrlKey -}}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
@@ -53,6 +58,12 @@ has finished, so these outlive the Job that needs them. */ -}}
 {{- $containers := list -}}
 {{- $sessionUrlEnv := printf "- name: DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" ($secretName | quote) ($urlKey | quote) -}}
 {{- $consoleUrlOnlyEnv := printf "- name: IRON_CONTROL_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" ($secretName | quote) ($consoleUrlKey | quote) -}}
+{{- if $secretFiles -}}
+{{- /* Files mode: password-less URLs from the values, each beside the file
+its password is read from. */ -}}
+{{- $sessionUrlEnv = include "centaur.databaseUrlFileEnv" (dict "root" $root "name" "DATABASE_URL" "url" $database.url "from" "migrations.job.database.url") -}}
+{{- $consoleUrlOnlyEnv = include "centaur.databaseUrlFileEnv" (dict "root" $root "name" "IRON_CONTROL_DATABASE_URL" "url" $database.consoleUrl "from" "migrations.job.database.consoleUrl") -}}
+{{- end -}}
 {{- $consoleUrlEnv := printf "%s\n- name: IRON_CONTROL_DATABASE_NAME\n  value: %s" $consoleUrlOnlyEnv ($console.database.name | quote) -}}
 {{- if and .Values.apiRs.enabled $steps.apiRs.enabled }}
 {{- /*
@@ -69,7 +80,9 @@ a URL that has no database path.
 {{- end }}
 {{- if and .Values.brain.enabled $steps.brain.enabled }}
 {{- $env := $sessionUrlEnv -}}
-{{- if and $steps.brain.setRolePassword .Values.brain.databaseUrl.existingSecretName }}
+{{- if and $secretFiles $steps.brain.setRolePassword .Values.brain.databaseUrl.url }}
+{{- $env = printf "%s\n%s" $env (include "centaur.databaseUrlFileEnv" (dict "root" $root "name" "BRAIN_DATABASE_URL" "url" .Values.brain.databaseUrl.url "from" "brain.databaseUrl.url")) -}}
+{{- else if and $steps.brain.setRolePassword .Values.brain.databaseUrl.existingSecretName }}
 {{- $env = printf "%s\n- name: BRAIN_DATABASE_URL\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" $env (.Values.brain.databaseUrl.existingSecretName | quote) (.Values.brain.databaseUrl.secretKey | quote) -}}
 {{- end }}
 {{- $containers = append $containers (dict "name" "brain" "image" .Values.brain.image "args" (default (list "migrate") $steps.brain.args) "env" $env) -}}
@@ -179,6 +192,7 @@ spec:
 {{ toYaml . | indent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" $job "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" $job "indent" 6) }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -199,7 +213,7 @@ spec:
       containers:
 {{- end }}
         - name: {{ $step.name }}
-          image: {{ printf "%s:%s" $step.image.repository $step.image.tag | quote }}
+          image: {{ include "centaur.image" $step.image | quote }}
           imagePullPolicy: {{ default "IfNotPresent" $step.image.pullPolicy }}
           {{- with $step.command }}
           command:
@@ -211,29 +225,41 @@ spec:
           {{- end }}
           env:
 {{ $step.env | indent 12 }}
-{{- with $database.passwordKey }}
+{{- if and $secretFiles $database.passwordKey }}
+{{ include "centaur.secretFileEnv" (dict "root" $root "name" "PGPASSWORD") | indent 12 }}
+{{- else if $database.passwordKey }}
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretName | quote }}
-                  key: {{ . | quote }}
+                  key: {{ $database.passwordKey | quote }}
 {{- end }}
             - name: RUST_LOG
               value: info
 {{- with $tlsEnv }}
 {{ . | indent 12 }}
 {{- end }}
-          {{- with $tlsMount }}
+          {{- if or $tlsMount $job.extraVolumeMounts }}
           volumeMounts:
+          {{- with $tlsMount }}
 {{ . | indent 12 }}
+          {{- end }}
+          {{- with $job.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
+          {{- end }}
           {{- end }}
           resources:
 {{ toYaml $job.resources | indent 12 }}
           securityContext:
 {{ toYaml $root.Values.containerSecurityContext | indent 12 }}
 {{- end }}
-      {{- with $tlsVolume }}
+      {{- if or $tlsVolume $job.extraVolumes }}
       volumes:
+      {{- with $tlsVolume }}
 {{ . | indent 8 }}
+      {{- end }}
+      {{- with $job.extraVolumes }}
+{{ toYaml . | indent 8 }}
+      {{- end }}
       {{- end }}
 {{- end }}

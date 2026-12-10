@@ -54,9 +54,10 @@ spec:
 {{ toYaml . | nindent 8 }}
       {{- end }}
 {{- include "centaur.podScheduling" (dict "values" .Values.postgres "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.postgres "indent" 6) }}
       containers:
         - name: postgres
-          image: {{ printf "%s:%s" .Values.postgres.image.repository .Values.postgres.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.postgres.image | quote }}
           imagePullPolicy: {{ .Values.postgres.image.pullPolicy }}
 {{- with .Values.postgres.args }}
           args:

@@ -28,9 +28,11 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.teamsbot "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.teamsbot "indent" 6) }}
       containers:
         - name: teamsbot
-          image: {{ printf "%s:%s" .Values.teamsbot.image.repository .Values.teamsbot.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.teamsbot.image | quote }}
           imagePullPolicy: {{ .Values.teamsbot.image.pullPolicy }}
           env:
 {{- with (include "centaur.databaseTlsNodeEnv" (dict "root" $ "extraCa" "") | trim) }}
@@ -44,30 +46,11 @@ spec:
               value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
             - name: TEAMS_DEFAULT_HARNESS_TYPE
               value: {{ .Values.sandbox.harnessEngine | quote }}
-            - name: TEAMS_BOT_APP_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sTEAMS_BOT_APP_ID" .Values.secretManager.envPrefix }}
-            - name: TEAMS_BOT_APP_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sTEAMS_BOT_APP_PASSWORD" .Values.secretManager.envPrefix }}
-            - name: TEAMS_BOT_APP_TENANT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sTEAMS_BOT_APP_TENANT_ID" .Values.secretManager.envPrefix }}
-            - name: TEAMSBOT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sTEAMSBOT_API_KEY" .Values.secretManager.envPrefix }}
-            - name: TEAMSBOT_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "teamsbot" "url" "session") | indent 18 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "TEAMS_BOT_APP_ID") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "TEAMS_BOT_APP_PASSWORD") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "TEAMS_BOT_APP_TENANT_ID") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "TEAMSBOT_API_KEY") | indent 12 }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "teamsbot" "url" "session" "name" "TEAMSBOT_DATABASE_URL") | indent 12 }}
             - name: TEAMS_ALLOWED_TEAM_IDS
               value: {{ .Values.teamsbot.allowedTeamIds | quote }}
             - name: TEAMS_ALLOWED_CHANNEL_IDS
@@ -102,13 +85,23 @@ spec:
             runAsGroup: 1000
           resources:
 {{ toYaml .Values.teamsbot.resources | nindent 12 }}
-{{- with $dbTlsMount }}
+{{- if or $dbTlsMount .Values.teamsbot.extraVolumeMounts }}
           volumeMounts:
+{{- with $dbTlsMount }}
 {{ . | indent 12 }}
 {{- end }}
-{{- with $dbTlsVolume }}
+{{- with .Values.teamsbot.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
+{{- end }}
+{{- end }}
+{{- if or $dbTlsVolume .Values.teamsbot.extraVolumes }}
       volumes:
+{{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with .Values.teamsbot.extraVolumes }}
+{{ toYaml . | indent 8 }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: v1

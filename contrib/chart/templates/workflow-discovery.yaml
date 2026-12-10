@@ -10,6 +10,8 @@ minus the sandbox service account, which exists to grant credentials.
 {{- $component := "workflow-discovery" -}}
 {{- $name := include "centaur.componentName" (dict "root" . "component" $component) -}}
 {{- $sandbox := .Values.sandbox -}}
+{{- /* Placement follows the sandboxes' unless workflowDiscovery sets its own. */ -}}
+{{- $own := .Values.workflowDiscovery | default dict -}}
 {{- /* Chart defaults, then the sandbox's keys (an explicit false wins), then a
 read-only root filesystem, which discovery always keeps. */ -}}
 {{- $securityContext := deepCopy (.Values.containerSecurityContext | default dict) -}}
@@ -44,20 +46,20 @@ spec:
 {{- with include "centaur.serviceAccountName" (dict "root" $ "key" "workflowDiscovery" "component" "workflow-discovery") }}
       serviceAccountName: {{ . | quote }}
 {{- end }}
-      {{- with $sandbox.runtimeClassName }}
+      {{- with (ternary $own.runtimeClassName $sandbox.runtimeClassName (hasKey $own "runtimeClassName")) }}
       runtimeClassName: {{ . | quote }}
       {{- end }}
-      {{- with $sandbox.priorityClassName }}
+      {{- with (ternary $own.priorityClassName $sandbox.priorityClassName (hasKey $own "priorityClassName")) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
       {{- if kindIs "bool" $sandbox.hostUsers }}
       hostUsers: {{ $sandbox.hostUsers }}
       {{- end }}
-      {{- with $sandbox.nodeSelector }}
+      {{- with (ternary $own.nodeSelector $sandbox.nodeSelector (hasKey $own "nodeSelector")) }}
       nodeSelector:
 {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $sandbox.tolerations }}
+      {{- with (ternary $own.tolerations $sandbox.tolerations (hasKey $own "tolerations")) }}
       tolerations:
 {{ toYaml . | nindent 8 }}
       {{- end }}
@@ -71,7 +73,7 @@ spec:
         runAsGroup: 1001
       containers:
         - name: workflow-discovery
-          image: {{ printf "%s:%s" .Values.sandbox.image.repository .Values.sandbox.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.sandbox.image | quote }}
           imagePullPolicy: {{ .Values.sandbox.image.pullPolicy }}
           command: ["python3", "/usr/local/bin/workflow-host", "serve"]
           env:
@@ -97,6 +99,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+{{- with $own.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
+{{- end }}
 {{- if $reposPath }}
             - name: repos
               mountPath: /home/agent/github
@@ -105,6 +110,9 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+{{- with $own.extraVolumes }}
+{{ toYaml . | indent 8 }}
+{{- end }}
 {{- if $reposPath }}
         - name: repos
 {{- /* Same choice api-rs makes for sandboxes (REPOS_PVC), so both see the same files. */}}

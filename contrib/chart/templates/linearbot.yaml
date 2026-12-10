@@ -31,9 +31,11 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.linearbot "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.linearbot "indent" 6) }}
       containers:
         - name: linearbot
-          image: {{ printf "%s:%s" .Values.linearbot.image.repository .Values.linearbot.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.linearbot.image | quote }}
           imagePullPolicy: {{ .Values.linearbot.image.pullPolicy }}
           env:
 {{- if .Values.linearbot.extraCaCertificates }}
@@ -53,28 +55,13 @@ spec:
               value: {{ .Values.sandbox.harnessEngine | quote }}
             # actor=app OAuth token from the Linear agent install; agent
             # sessions are unavailable on a plain personal API key.
-            - name: LINEAR_ACCESS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sLINEAR_ACCESS_TOKEN" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "LINEAR_ACCESS_TOKEN") | indent 12 }}
             # linearbot's own webhook signing secret — distinct from the api-rs
             # linear_webhook workflow's LINEAR_WEBHOOK_SECRET (separate Linear
             # webhook, separate signing secret).
-            - name: LINEARBOT_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sLINEARBOT_WEBHOOK_SECRET" .Values.secretManager.envPrefix }}
-            - name: LINEARBOT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sLINEARBOT_API_KEY" .Values.secretManager.envPrefix }}
-            - name: LINEARBOT_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "linearbot" "url" "session") | indent 18 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "LINEARBOT_WEBHOOK_SECRET") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "LINEARBOT_API_KEY") | indent 12 }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "linearbot" "url" "session" "name" "LINEARBOT_DATABASE_URL") | indent 12 }}
             - name: LINEARBOT_USER_NAME
               value: {{ .Values.linearbot.userName | quote }}
 {{- with .Values.linearbot.reasoningEffort }}
@@ -112,10 +99,13 @@ spec:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
 {{ toYaml .Values.linearbot.resources | nindent 12 }}
-{{- if or .Values.linearbot.extraCaCertificates $dbTlsMount }}
+{{- if or .Values.linearbot.extraCaCertificates $dbTlsMount .Values.linearbot.extraVolumeMounts .Values.linearbot.extraVolumes }}
           volumeMounts:
 {{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with .Values.linearbot.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
 {{- end }}
 {{- if .Values.linearbot.extraCaCertificates }}
             - name: extra-ca-certificates
@@ -125,6 +115,9 @@ spec:
       volumes:
 {{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with .Values.linearbot.extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- if .Values.linearbot.extraCaCertificates }}
         - name: extra-ca-certificates

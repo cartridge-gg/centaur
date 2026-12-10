@@ -62,9 +62,11 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.githubbot "indent" 6) }}
+{{- include "centaur.podClasses" (dict "values" .Values.githubbot "indent" 6) }}
       containers:
         - name: githubbot
-          image: {{ printf "%s:%s" .Values.githubbot.image.repository .Values.githubbot.image.tag | quote }}
+          image: {{ include "centaur.image" .Values.githubbot.image | quote }}
           imagePullPolicy: {{ .Values.githubbot.image.pullPolicy }}
           env:
 {{- if .Values.githubbot.extraCaCertificates }}
@@ -85,26 +87,11 @@ spec:
             # Personal access token for the bot's GitHub teammate account — kept
             # distinct from the sandbox tool token so the bot acts as its own
             # GitHub user (requestable as a reviewer, @-mentionable).
-            - name: GITHUB_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGITHUBBOT_TOKEN" .Values.secretManager.envPrefix }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "GITHUB_TOKEN" "key" "GITHUBBOT_TOKEN") | indent 12 }}
             # githubbot's own webhook signing secret (the GitHub repo/org webhook).
-            - name: GITHUB_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGITHUBBOT_WEBHOOK_SECRET" .Values.secretManager.envPrefix }}
-            - name: GITHUBBOT_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "centaur.secretEnvName" . }}
-                  key: {{ printf "%sGITHUBBOT_API_KEY" .Values.secretManager.envPrefix }}
-            - name: GITHUBBOT_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-{{ include "centaur.databaseUrlSecretRef" (dict "root" $ "key" "githubbot" "url" "session") | indent 18 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "GITHUB_WEBHOOK_SECRET" "key" "GITHUBBOT_WEBHOOK_SECRET") | indent 12 }}
+{{ include "centaur.sharedSecretEnv" (dict "root" $ "name" "GITHUBBOT_API_KEY") | indent 12 }}
+{{ include "centaur.databaseUrlEnv" (dict "root" $ "key" "githubbot" "url" "session" "name" "GITHUBBOT_DATABASE_URL") | indent 12 }}
             - name: GITHUB_BOT_USERNAME
               value: {{ required "githubbot.userName is required (the bot account's GitHub login)" .Values.githubbot.userName | quote }}
             # v2 PR self-management knobs.
@@ -166,10 +153,13 @@ spec:
           resources:
 {{ toYaml .Values.githubbot.resources | nindent 12 }}
 {{- $prompts := or .Values.githubbot.reviewPrompt .Values.githubbot.issuePrompt .Values.githubbot.managementPrompt }}
-{{- if or $prompts .Values.githubbot.extraCaCertificates $dbTlsMount }}
+{{- if or $prompts .Values.githubbot.extraCaCertificates $dbTlsMount .Values.githubbot.extraVolumeMounts .Values.githubbot.extraVolumes }}
           volumeMounts:
 {{- with $dbTlsMount }}
 {{ . | indent 12 }}
+{{- end }}
+{{- with .Values.githubbot.extraVolumeMounts }}
+{{ toYaml . | indent 12 }}
 {{- end }}
 {{- if .Values.githubbot.extraCaCertificates }}
             - name: extra-ca-certificates
@@ -184,6 +174,9 @@ spec:
       volumes:
 {{- with $dbTlsVolume }}
 {{ . | indent 8 }}
+{{- end }}
+{{- with .Values.githubbot.extraVolumes }}
+{{ toYaml . | indent 8 }}
 {{- end }}
 {{- if .Values.githubbot.extraCaCertificates }}
         - name: extra-ca-certificates
