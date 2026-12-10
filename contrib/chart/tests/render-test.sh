@@ -552,6 +552,27 @@ grep -q '^kind: ServiceAccount$' "$(tpl apirs)" && pass "the api-rs ServiceAccou
 expect_render_fail "annotations for an api-rs account the chart does not create" 'apiRs.serviceAccount.annotations is set' \
   --set apiRs.serviceAccount.create=false --set apiRs.serviceAccount.annotations.a=b
 
+# --- api-rs reads every KUBERNETES_* variable the chart gives it --------------
+# Each is a clap argument's env in crates/centaur-api-server/src/args.rs; one
+# without a reader is silently ignored (the sandbox namespace split would
+# render and do nothing).
+args_rs="$chart_src/../../crates/centaur-api-server/src/args.rs"
+if [ -f "$args_rs" ]; then
+  render --set sandbox.namespace=sandboxes --set companyContext.enabled=true \
+    --set ironProxy.databaseRoute=false --set ironProxy.clusterDnsEgress=false \
+    --set ironProxy.serviceAccountName=sandbox-proxy --show-only templates/apirs.yaml >"$tmp/apirs-env.yaml" \
+    || fail "the api-rs render for the argument check failed"
+  seen=0 unread=""
+  for name in $(grep -oE '^ *- name: KUBERNETES_[A-Z0-9_]+$' "$tmp/apirs-env.yaml" | awk '{print $3}' | sort -u); do
+    seen=$((seen + 1))
+    grep -qF "env = \"$name\"" "$args_rs" || unread="$unread $name"
+  done
+  [ -z "$unread" ] && [ "$seen" -ge 10 ] && pass "api-rs reads every KUBERNETES_* variable the chart sets ($seen)" \
+    || fail "api-rs has no argument for:${unread:- (only $seen variables seen)}"
+else
+  echo "skip: $args_rs not found (chart outside its repository)"
+fi
+
 # --- Images by digest --------------------------------------------------------
 digest="sha256:$(printf 'a%.0s' $(seq 64))"
 render --set "apiRs.image.digest=$digest" --show-only templates/apirs.yaml >"$tmp/digest.yaml"
@@ -561,11 +582,15 @@ expect_render_fail "a digest that is not sha256:<64 hex>" 'is not sha256' --set 
 expect_render_fail "a tag given as a digest" 'is not sha256' --set sandbox.image.digest=latest
 
 # --- Secrets from files, digests and placement for every workload -----------
+# linearbot, githubbot, discordbot and teamsbot read no *_FILE variable, so
+# files mode refuses them (below); every other workload is on.
 iso() {
-  render -f "$example_values" -f "$isolated_values" \
-    --set linearbot.enabled=true --set githubbot.enabled=true --set githubbot.userName=bot \
-    --set discordbot.enabled=true --set teamsbot.enabled=true "$@"
+  render -f "$example_values" -f "$isolated_values" "$@"
 }
+for bot in linearbot githubbot discordbot teamsbot; do
+  expect_render_fail "$bot in files mode" "$bot reads its secrets only from plain variables" \
+    -f "$example_values" -f "$isolated_values" --set "$bot.enabled=true" --set githubbot.userName=bot
+done
 iso_tpl() {
   local out="$tmp/iso-$1"
   [ -f "$out" ] || iso --show-only "templates/$1.yaml" >"$out"
@@ -600,10 +625,6 @@ token-broker:token-broker:2:CONSOLE_DATABASE_PASSWORD_FILE,IRON_CONTROL_DATABASE
 company-context:company-context:1:DATABASE_PASSWORD_FILE,IRON_CONTROL_DATABASE_PASSWORD_FILE,CENTAUR_JWT_SIGNING_SECRET_FILE,OPENAI_API_KEY_FILE,SLACK_BOT_TOKEN_FILE
 brain:brain:1:BRAIN_DATABASE_PASSWORD_FILE
 slackbotv2:slackbot:1:SLACKBOTV2_DATABASE_PASSWORD_FILE,SLACK_BOT_TOKEN_FILE,SLACK_SIGNING_SECRET_FILE,SLACKBOT_API_KEY_FILE
-linearbot:linearbot:1:LINEARBOT_DATABASE_PASSWORD_FILE,LINEARBOT_API_KEY_FILE
-githubbot:githubbot:1:GITHUBBOT_DATABASE_PASSWORD_FILE,GITHUBBOT_API_KEY_FILE
-discordbot:discordbot:1:DISCORDBOT_DATABASE_PASSWORD_FILE,DISCORDBOT_API_KEY_FILE
-teamsbot:teamsbot:1:TEAMSBOT_DATABASE_PASSWORD_FILE,TEAMSBOT_API_KEY_FILE
 migrate-job:migrate:3:DATABASE_PASSWORD_FILE,IRON_CONTROL_DATABASE_PASSWORD_FILE,BRAIN_DATABASE_PASSWORD_FILE,PGPASSWORD_FILE
 '
 for entry in $files; do

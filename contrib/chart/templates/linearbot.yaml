@@ -1,4 +1,7 @@
 {{- if .Values.linearbot.enabled }}
+{{- if include "centaur.secretFiles" . }}
+{{- fail "linearbot.enabled with secrets.source=files: linearbot reads its secrets only from plain variables, not from *_FILE; use secrets.source=kubernetes or leave linearbot off" }}
+{{- end }}
 {{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
 {{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}

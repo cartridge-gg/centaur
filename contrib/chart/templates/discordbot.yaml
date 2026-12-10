@@ -1,4 +1,7 @@
 {{- if .Values.discordbot.enabled }}
+{{- if include "centaur.secretFiles" . }}
+{{- fail "discordbot.enabled with secrets.source=files: discordbot reads its secrets only from plain variables, not from *_FILE; use secrets.source=kubernetes or leave discordbot off" }}
+{{- end }}
 {{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
 {{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}

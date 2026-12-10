@@ -1,4 +1,7 @@
 {{- if .Values.githubbot.enabled }}
+{{- if include "centaur.secretFiles" . }}
+{{- fail "githubbot.enabled with secrets.source=files: githubbot reads its secrets only from plain variables, not from *_FILE; use secrets.source=kubernetes or leave githubbot off" }}
+{{- end }}
 {{- $dbTlsMount := include "centaur.databaseTlsVolumeMount" . | trim }}
 {{- $dbTlsVolume := include "centaur.databaseTlsVolume" . | trim }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}

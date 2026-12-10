@@ -324,9 +324,16 @@ secrets:
   # scheme://user@host..., with no password in the userinfo or the query
   # string; a keyword/value connection string is refused.
   #
-  # Workflow hosts are handed api-rs's DATABASE_URL as a plain value by
-  # api-rs. In files mode that URL has no password and the host is given no
-  # password file, so workflow hosts cannot reach the database in this mode.
+  # Workflow hosts are handed WORKFLOW_HOST_DATABASE_URL, or else api-rs's
+  # DATABASE_URL, by api-rs as a plain value in the workflow-run pod spec. In
+  # files mode api-rs puts the password from the file into that URL first, so
+  # the pod spec carries it, as it does in kubernetes mode. Give workflow
+  # hosts a role of their own with WORKFLOW_HOST_DATABASE_URL and
+  # WORKFLOW_HOST_DATABASE_PASSWORD_FILE in apiRs.extraEnv.
+  #
+  # Only api-rs, proxy-sync, token-broker, company-context, brain and
+  # slackbotv2 read *_FILE. Rendering linearbot, githubbot, discordbot or
+  # teamsbot in files mode is refused.
   source: kubernetes
   filesMountPath: /var/run/secrets/centaur
   # Variables a service treats as optional (api-rs's SLACK_BOT_TOKEN,
