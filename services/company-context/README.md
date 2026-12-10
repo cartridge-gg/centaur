@@ -52,6 +52,16 @@ Required:
 - `SLACK_BOT_TOKEN`: the Slack app's bot token, used to list workspace users (requires `users:read`) and synced as a Slack credential (with `channels:read`, `channels:history`, `groups:read`, `groups:history`, and `files:read` for the channels it is in)
 - `CENTAUR_JWT_SIGNING_SECRET`: the secret the Console signs principal API JWTs with, used to authenticate the query endpoints
 
+Secrets can come from mounted files instead of the environment. For the two
+encryption variables, `OPENAI_API_KEY`, `SLACK_BOT_TOKEN`,
+`CENTAUR_JWT_SIGNING_SECRET` and `PGPASSWORD`, set `<NAME>_FILE` to the path of a file holding the value. Leave the password out of
+`DATABASE_URL` and `IRON_CONTROL_DATABASE_URL` and name its file in
+`DATABASE_PASSWORD_FILE` and `IRON_CONTROL_DATABASE_PASSWORD_FILE`; this also
+holds for `migrate`, for a URL given in the environment. Setting a value and its file together, a missing or empty file, or a
+password file beside a URL that already has a password stops the service at
+start. `CENTAUR_SECRET_FILE_VARS` names further variables that accept
+`<NAME>_FILE`. The rules live in `crates/centaur-secret-env`.
+
 The service discovers live per-user broker credentials belonging to the Google
 OAuth app selected by `COMPANY_CONTEXT_GOOGLE_OAUTH_APP_SLUG` (default
 `google`); Drive sync uses those with the `drive.readonly` scope and Calendar

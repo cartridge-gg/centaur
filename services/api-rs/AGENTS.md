@@ -40,6 +40,12 @@ Read the relevant RFC under `rfcs/` before changing a core protocol.
   is not proof that the caller may read another session, tool, or file.
 - Logs and durable events must not contain bearer tokens, secret values, or raw
   credential material.
+- Secrets may arrive as mounted files: `<NAME>_FILE` beside a secret variable
+  and `<NAME>_PASSWORD_FILE` beside a database URL (`crates/centaur-secret-env`
+  holds the rules). `main` installs them before the runtime starts. A new
+  secret variable goes in the list in `args.rs` (`SERVER_FILE_SECRETS`) in the
+  same change; one whose name comes from configuration is named at deploy time
+  in `CENTAUR_SECRET_FILE_VARS`.
 
 ## Database changes
 

@@ -26,6 +26,14 @@ excluded from the HTTP request metrics.
 - `BIND_ADDR` — listen address; defaults to `0.0.0.0:8080`.
 - `DATABASE_MAX_CONNECTIONS` — SQLx pool limit; defaults to `5`.
 
+Secrets can come from mounted files instead of the environment. For the two
+encryption variables, `CENTAUR_JWT_SIGNING_SECRET` and `PGPASSWORD`, set `<NAME>_FILE` to the path of a file holding the value. Leave the
+password out of `IRON_CONTROL_DATABASE_URL` and name its file in
+`IRON_CONTROL_DATABASE_PASSWORD_FILE`. Setting a value and its file together, a missing or empty file, or a
+password file beside a URL that already has a password stops the service at
+start. `CENTAUR_SECRET_FILE_VARS` names further variables that accept
+`<NAME>_FILE`. The rules live in `crates/centaur-secret-env`.
+
 ## Tests
 
 Integration tests run the HTTP handlers against Postgres with Console's schema.

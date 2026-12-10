@@ -109,6 +109,14 @@ variable; run `centaur-token-broker --help` for the complete list.
 - `DATABASE_MAX_CONNECTIONS` — SQLx pool limit; defaults to `5`.
 - `BIND_ADDR` — listen address for `/healthz` and `/metrics`; defaults to `0.0.0.0:8080`.
 
+Secrets can come from mounted files instead of the environment. For the two
+encryption variables and `PGPASSWORD`, set `<NAME>_FILE` to the path of a file holding the value. Leave the password out of
+`IRON_CONTROL_DATABASE_URL` and name its file in
+`IRON_CONTROL_DATABASE_PASSWORD_FILE`. Setting a value and its file together, a missing or empty file, or a
+password file beside a URL that already has a password stops the service at
+start. `CENTAUR_SECRET_FILE_VARS` names further variables that accept
+`<NAME>_FILE`. The rules live in `crates/centaur-secret-env`.
+
 On `SIGTERM` the service stops starting refreshes and finishes the ones in
 progress, so a token the endpoint has just rotated is stored.
 

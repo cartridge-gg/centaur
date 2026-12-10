@@ -63,6 +63,17 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
 
 ## Environment
 
+Secrets can come from mounted files instead of the environment. Leave the
+password out of `BRAIN_DATABASE_URL` (and, for `migrate`, `DATABASE_URL`) and
+name its file in `BRAIN_DATABASE_PASSWORD_FILE` (`DATABASE_PASSWORD_FILE`);
+this applies to a URL given in the environment, not as a flag. For
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `PGPASSWORD`, set `<NAME>_FILE` to
+the path of a file holding the value. Setting a value and its file together, a
+missing or empty file, or a password file beside a URL that already has a
+password stops the service at start. `CENTAUR_SECRET_FILE_VARS` names further
+variables that accept `<NAME>_FILE`. The rules live in
+`crates/centaur-secret-env`.
+
 - `BRAIN_DATABASE_URL` — optional Postgres DSN for nanocode durability,
   connecting as the `centaur_brain` role, whose default search_path is the
   `nanocode` schema. When unset the service keeps state in memory, which is for

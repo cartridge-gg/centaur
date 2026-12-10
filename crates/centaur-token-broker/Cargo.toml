@@ -8,6 +8,7 @@ license = "MIT"
 active-record-encryption = { path = "../active-record-encryption" }
 axum = "0.8"
 base64 = "0.23"
+centaur-secret-env = { path = "../centaur-secret-env" }
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
