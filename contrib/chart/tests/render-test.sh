@@ -288,8 +288,9 @@ fi
 render -f "$example_values" \
   --show-only templates/migrate-job.yaml \
   --show-only templates/serviceaccounts.yaml |
-  # The chart version changes with every release; it is not under test.
-  sed '/helm.sh\/chart:/d' >"$tmp/golden.yaml"
+  # The chart version changes with every release, and helm versions differ in
+  # the blank lines they leave around documents; neither is under test.
+  sed -e '/helm.sh\/chart:/d' -e '/^[[:space:]]*$/d' >"$tmp/golden.yaml"
 if [ "${UPDATE_GOLDEN:-}" = 1 ]; then
   cp "$tmp/golden.yaml" "$golden"
   echo "updated $golden"

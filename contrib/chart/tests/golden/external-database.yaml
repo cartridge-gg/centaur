@@ -5,7 +5,6 @@ kind: NetworkPolicy
 metadata:
   name: t-centaur-migrate
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
@@ -17,7 +16,6 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-
       app.kubernetes.io/name: centaur
       app.kubernetes.io/instance: t
       app.kubernetes.io/component: migrate
@@ -40,8 +38,6 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-
-
 ---
 # Source: centaur/templates/migrate-job.yaml
 apiVersion: v1
@@ -49,7 +45,6 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-migrate
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
@@ -60,8 +55,6 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
     helm.sh/hook-weight: "-6"
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/migrate-job.yaml
 apiVersion: batch/v1
@@ -69,7 +62,6 @@ kind: Job
 metadata:
   name: t-centaur-migrate
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
@@ -84,7 +76,6 @@ spec:
   template:
     metadata:
       labels:
-
         app.kubernetes.io/name: centaur
         app.kubernetes.io/instance: t
         app.kubernetes.io/component: migrate
@@ -225,8 +216,6 @@ spec:
             items:
               - key: "ca.crt"
                 path: "ca.crt"
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -234,17 +223,13 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-company-context
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: company-context
   annotations:
-
     example.com/identity: centaur-company-context
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -252,17 +237,13 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-brain
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: brain
   annotations:
-
     example.com/identity: centaur-brain
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -270,14 +251,11 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-proxy-sync
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: proxy-sync
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -285,14 +263,11 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-token-broker
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: token-broker
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -300,14 +275,11 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-workflow-discovery
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: workflow-discovery
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -315,14 +287,11 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-repo-cache
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: repo-cache
 automountServiceAccountToken: false
-
-
 ---
 # Source: centaur/templates/serviceaccounts.yaml
 apiVersion: v1
@@ -330,14 +299,10 @@ kind: ServiceAccount
 metadata:
   name: t-centaur-slackbotv2
   labels:
-
     app.kubernetes.io/name: centaur
     app.kubernetes.io/instance: t
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: slackbotv2
   annotations:
-
     example.com/identity: centaur-slackbot
 automountServiceAccountToken: false
-
-
