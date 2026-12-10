@@ -86,6 +86,58 @@ impl Bundle {
     }
 }
 
+/// Check, without changing anything, that every migration in `bundle` is
+/// recorded in the extension ledger with the contents it carries.
+pub(crate) async fn verify(
+    conn: &mut PgConnection,
+    bundle: Option<&Bundle>,
+) -> Result<(), SessionStoreError> {
+    let Some(bundle) = bundle else {
+        return Ok(());
+    };
+    if bundle.migrations.is_empty() {
+        return Ok(());
+    }
+    let tracked: bool =
+        sqlx::query_scalar("SELECT to_regclass('schema_migrations_extensions') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    let applied: Vec<(i64, String, Vec<u8>)> = if tracked {
+        sqlx::query_as(
+            "SELECT version, description, checksum FROM schema_migrations_extensions WHERE namespace=$1",
+        )
+        .bind(&bundle.namespace)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        Vec::new()
+    };
+    for entry in &bundle.migrations {
+        let recorded = applied
+            .iter()
+            .find(|(version, _, _)| *version == entry.version);
+        match recorded {
+            None => {
+                return Err(SessionStoreError::SchemaNotCurrent(format!(
+                    "extension migration {}/{} is not applied; run `centaur-api-server migrate` before starting this version",
+                    bundle.namespace, entry.version
+                )));
+            }
+            Some((_, description, checksum))
+                if *description != entry.description
+                    || checksum.as_slice() != entry.migration().checksum.as_ref() =>
+            {
+                return Err(invalid(format!(
+                    "missing or changed extension migration {}/{}",
+                    bundle.namespace, entry.version
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Hold SQLx's own advisory lock across adoption, upstream migrations and
 /// extension application. Concurrent new API replicas cannot interleave them.
 /// An old binary must be stopped during the one-time legacy adoption rollout.

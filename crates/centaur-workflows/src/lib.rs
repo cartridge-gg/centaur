@@ -655,6 +655,80 @@ struct SlackPostResult {
     ts: String,
 }
 
+/// How [`WorkflowRuntime`] treats its Absurd queues when it starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueSetup {
+    /// Create the queues and their tables if they are missing. Needs a role
+    /// that may create tables in the `absurd` schema.
+    Create,
+    /// Check that the queues exist and create nothing, for a role that may
+    /// not create objects; see [`verify_workflow_queues`].
+    Verify,
+}
+
+/// The Absurd queues the workflow runtime uses.
+pub const WORKFLOW_QUEUES: [&str; 2] = [WORKFLOW_QUEUE, WORKFLOW_SCHEDULE_QUEUE];
+
+/// Per-queue tables `absurd.ensure_queue_tables` creates for an unpartitioned
+/// queue.
+const QUEUE_TABLE_PREFIXES: [&str; 5] = ["t_", "r_", "c_", "e_", "w_"];
+
+/// Create the workflow runtime's Absurd queues and their tables. Idempotent;
+/// part of the migration step, since it issues DDL.
+pub async fn create_workflow_queues(pool: &sqlx::PgPool) -> Result<(), WorkflowRuntimeError> {
+    for queue in WORKFLOW_QUEUES {
+        let client = Client::from_pool_with_options(
+            pool.clone(),
+            ClientOptions {
+                queue_name: queue.to_owned(),
+                ..ClientOptions::default()
+            },
+        )?;
+        client
+            .create_queue(Some(queue), CreateQueueOptions::default())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Check, without changing anything, that every workflow queue and its tables
+/// exist. Fails with [`WorkflowRuntimeError::QueuesNotReady`] otherwise.
+pub async fn verify_workflow_queues(pool: &sqlx::PgPool) -> Result<(), WorkflowRuntimeError> {
+    let schema: bool = sqlx::query_scalar("select to_regclass('absurd.queues') is not null")
+        .fetch_one(pool)
+        .await?;
+    if !schema {
+        return Err(WorkflowRuntimeError::QueuesNotReady(
+            "the absurd schema is missing; run `centaur-api-server migrate` first".to_owned(),
+        ));
+    }
+    for queue in WORKFLOW_QUEUES {
+        let registered: bool =
+            sqlx::query_scalar("select exists (select 1 from absurd.queues where queue_name = $1)")
+                .bind(queue)
+                .fetch_one(pool)
+                .await?;
+        if !registered {
+            return Err(WorkflowRuntimeError::QueuesNotReady(format!(
+                "workflow queue {queue} does not exist; run `centaur-api-server migrate` first"
+            )));
+        }
+        for prefix in QUEUE_TABLE_PREFIXES {
+            let table = format!("absurd.{prefix}{queue}");
+            let present: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+                .bind(&table)
+                .fetch_one(pool)
+                .await?;
+            if !present {
+                return Err(WorkflowRuntimeError::QueuesNotReady(format!(
+                    "workflow queue table {table} is missing; run `centaur-api-server migrate` first"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl WorkflowRuntime {
     pub async fn new(
         store: PgSessionStore,
@@ -663,6 +737,31 @@ impl WorkflowRuntime {
         workflow_discovery: WorkflowDiscoveryClient,
         workflow_principal_registrar: WorkflowPrincipalRegistrar,
     ) -> Result<Self, WorkflowRuntimeError> {
+        Self::new_with_queue_setup(
+            store,
+            session_runtime,
+            workflow_host_sandbox,
+            workflow_discovery,
+            workflow_principal_registrar,
+            QueueSetup::Create,
+        )
+        .await
+    }
+
+    /// [`WorkflowRuntime::new`], choosing whether the queues are created or
+    /// only checked.
+    pub async fn new_with_queue_setup(
+        store: PgSessionStore,
+        session_runtime: SessionRuntime,
+        workflow_host_sandbox: WorkflowHostSandboxRuntime,
+        workflow_discovery: WorkflowDiscoveryClient,
+        workflow_principal_registrar: WorkflowPrincipalRegistrar,
+        queue_setup: QueueSetup,
+    ) -> Result<Self, WorkflowRuntimeError> {
+        match queue_setup {
+            QueueSetup::Create => create_workflow_queues(store.pool()).await?,
+            QueueSetup::Verify => verify_workflow_queues(store.pool()).await?,
+        }
         let client = Client::from_pool_with_options(
             store.pool().clone(),
             ClientOptions {
@@ -670,9 +769,6 @@ impl WorkflowRuntime {
                 ..ClientOptions::default()
             },
         )?;
-        client
-            .create_queue(Some(WORKFLOW_QUEUE), CreateQueueOptions::default())
-            .await?;
         let schedule_client = Client::from_pool_with_options(
             store.pool().clone(),
             ClientOptions {
@@ -680,9 +776,6 @@ impl WorkflowRuntime {
                 ..ClientOptions::default()
             },
         )?;
-        schedule_client
-            .create_queue(Some(WORKFLOW_SCHEDULE_QUEUE), CreateQueueOptions::default())
-            .await?;
         let workflow_client = client.clone();
 
         let discovery = discover_python_workflow_metadata_at_startup(&workflow_discovery).await;
@@ -4822,6 +4915,10 @@ pub enum WorkflowRuntimeError {
     /// HTTP 502.
     #[error("{0}")]
     Upstream(String),
+    /// The workflow queues are missing and this start was told not to
+    /// create them.
+    #[error("workflow queues are not ready: {0}")]
+    QueuesNotReady(String),
     #[error(transparent)]
     Absurd(#[from] absurd::Error),
     #[error(transparent)]

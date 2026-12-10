@@ -112,6 +112,19 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    /// Whether this start migrates its schemas or only checks them.
+    pub(crate) fn schema_startup(&self) -> Result<centaur_api_server::SchemaStartup, ServerError> {
+        match (self.server.migrate_on_start, self.server.run_migrations) {
+            (true, session) => Ok(centaur_api_server::SchemaStartup::Migrate { session }),
+            (false, false) => Ok(centaur_api_server::SchemaStartup::VerifyOnly),
+            (false, true) => Err(ServerError::UnsupportedConfig(
+                "RUN_MIGRATIONS=true contradicts API_RS_MIGRATE_ON_START=false; \
+                 migrate with `centaur-api-server migrate` and unset RUN_MIGRATIONS"
+                    .to_owned(),
+            )),
+        }
+    }
+
     pub(crate) async fn sandbox_runtime(&self) -> Result<SandboxRuntime, ServerError> {
         self.sandbox.runtime().await
     }
@@ -863,6 +876,10 @@ pub(crate) struct MigrateArgs {
     /// backend the database was first migrated with.
     #[arg(long, value_parser = TextSearchBackend::from_str)]
     pub(crate) text_search: TextSearchBackend,
+    /// Postgres URL of the Console database to migrate as well. Omit it to
+    /// migrate only the session database and the workflow queues.
+    #[arg(long)]
+    pub(crate) console_database_url: Option<String>,
 }
 
 impl MigrateArgs {
@@ -910,6 +927,20 @@ pub(crate) struct ServerArgs {
     pub(crate) bind_addr: SocketAddr,
     #[arg(long, env = "RUN_MIGRATIONS", default_value_t = false)]
     pub(crate) run_migrations: bool,
+    /// Migrate on start (the default). `false` makes the server create
+    /// nothing: it checks that the session and Console schemas and the
+    /// workflow queues are current and refuses to start otherwise, so it can
+    /// run as a role without CREATE privileges against a database that
+    /// `centaur-api-server migrate` prepared. Incompatible with
+    /// `RUN_MIGRATIONS=true`.
+    #[arg(
+        long,
+        env = "API_RS_MIGRATE_ON_START",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub(crate) migrate_on_start: bool,
     /// Keyword search backend that migrations install: `paradedb` (requires
     /// the pg_search extension) or `postgres` (built-in full-text search). A
     /// database keeps the backend it was first migrated with.
@@ -3319,6 +3350,7 @@ mod tests {
         .expect("migrate flags parse");
         assert_eq!(args.database_url, "postgres://flag.example/centaur");
         assert_eq!(args.text_search, TextSearchBackend::Paradedb);
+        assert_eq!(args.console_database_url, None);
 
         for missing in [
             vec!["migrate", "--text-search", "postgres"],
@@ -3359,6 +3391,37 @@ mod tests {
                 what: "unsupported transform".to_owned(),
             })
         ));
+    }
+
+    #[test]
+    fn schema_startup_migrates_by_default_and_verifies_when_told_not_to() {
+        use centaur_api_server::SchemaStartup;
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap().schema_startup()
+        };
+        assert_eq!(
+            parse(&[]).unwrap(),
+            SchemaStartup::Migrate { session: false }
+        );
+        assert_eq!(
+            parse(&["--run-migrations"]).unwrap(),
+            SchemaStartup::Migrate { session: true }
+        );
+        assert_eq!(
+            parse(&["--migrate-on-start", "false"]).unwrap(),
+            SchemaStartup::VerifyOnly
+        );
+        assert!(parse(&["--migrate-on-start", "false", "--run-migrations"]).is_err());
+
+        let _env = EnvGuard::set(&[("API_RS_MIGRATE_ON_START", "false")]);
+        assert_eq!(parse(&[]).unwrap(), SchemaStartup::VerifyOnly);
     }
 
     #[test]
