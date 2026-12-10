@@ -67,6 +67,14 @@ spec:
             # The same keyword search backend api-rs migrates the database with.
             - name: DATABASE_TEXT_SEARCH
               value: {{ get .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH" | default (ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled) | quote }}
+{{- if and (hasKey $companyContext "migrateOnStart") (ne (toString $companyContext.migrateOnStart) "true") }}
+            # Migrations run as a separate step (`centaur-company-context
+            # migrate`); company-context only checks that its schema and queues
+            # are current and creates nothing, so its database role needs no
+            # CREATE privilege.
+            - name: COMPANY_CONTEXT_MIGRATE_ON_START
+              value: "false"
+{{- end }}
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:

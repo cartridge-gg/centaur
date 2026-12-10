@@ -61,7 +61,7 @@ impl TestDatabase {
 
 /// The text-search backend tests migrate with: `paradedb` where pg_search is
 /// available, `postgres` elsewhere.
-async fn test_text_search(admin: &mut PgConnection) -> TextSearchBackend {
+pub(crate) async fn test_text_search(admin: &mut PgConnection) -> TextSearchBackend {
     let pg_search: bool = sqlx::query_scalar(
         "select exists (select 1 from pg_available_extensions where name = 'pg_search')",
     )

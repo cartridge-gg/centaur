@@ -17,6 +17,8 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+use crate::config::{QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME};
+
 static PARADEDB_MIGRATOR: Migrator = sqlx::migrate!("./migrations/paradedb");
 static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
 
@@ -39,7 +41,7 @@ impl TextSearchBackend {
         }
     }
 
-    fn migrator(self) -> &'static Migrator {
+    pub(crate) fn migrator(self) -> &'static Migrator {
         match self {
             Self::Paradedb => &PARADEDB_MIGRATOR,
             Self::Postgres => &POSTGRES_MIGRATOR,
@@ -66,19 +68,202 @@ impl FromStr for TextSearchBackend {
     }
 }
 
+/// What the service does with its schema when it starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchemaStartup {
+    /// Apply pending migrations and create the Absurd queues, as before
+    /// `COMPANY_CONTEXT_MIGRATE_ON_START` existed. Needs a role that may create
+    /// objects.
+    Migrate,
+    /// Create nothing. Check that every migration this build carries is
+    /// applied and that the queues exist, and fail otherwise, so the service
+    /// can run as a role without CREATE privileges against a database that
+    /// `centaur-company-context migrate` prepared.
+    VerifyOnly,
+}
+
+/// Connect to the database and migrate it or check it, as `startup` says,
+/// including the Absurd queues the workers use. This is everything the
+/// service does to its schema before it serves.
+pub async fn connect(
+    database_url: &str,
+    backend: TextSearchBackend,
+    startup: SchemaStartup,
+) -> Result<PgPool> {
+    match startup {
+        SchemaStartup::Migrate => {
+            let pool = connect_and_migrate(database_url, backend).await?;
+            create_queues(&pool).await?;
+            Ok(pool)
+        }
+        SchemaStartup::VerifyOnly => {
+            let pool = connect_pool(database_url).await?;
+            {
+                let mut conn = pool
+                    .acquire()
+                    .await
+                    .context("connect company context database")?;
+                verify(&mut conn, backend).await?;
+            }
+            verify_queues(&pool).await?;
+            Ok(pool)
+        }
+    }
+}
+
 pub async fn connect_and_migrate(database_url: &str, backend: TextSearchBackend) -> Result<PgPool> {
     let mut migration_connection = PgConnection::connect(database_url)
         .await
         .context("connect migration database")?;
     migrate(&mut migration_connection, backend).await?;
     migration_connection.close().await?;
+    connect_pool(database_url).await
+}
 
+async fn connect_pool(database_url: &str) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(database_url).context("parse DATABASE_URL")?;
     PgPoolOptions::new()
         .max_connections(10)
         .connect_with(options)
         .await
         .context("connect company context database")
+}
+
+/// The Absurd queues the service's workers use.
+pub const QUEUES: [&str; 3] = [QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME];
+
+/// Per-queue tables `absurd.ensure_queue_tables` creates for an unpartitioned
+/// queue.
+const QUEUE_TABLE_PREFIXES: [&str; 5] = ["t_", "r_", "c_", "e_", "w_"];
+
+/// Create the Absurd queues the service's workers use, with their tables.
+/// Idempotent. It issues DDL, so it belongs to the migration step. The
+/// `absurd` schema itself comes from the session database migrations.
+pub async fn create_queues(pool: &PgPool) -> Result<()> {
+    if !absurd_installed(pool).await? {
+        bail!(
+            "the absurd schema is missing; apply the session database migrations \
+             (`centaur-api-server migrate`) before company-context creates its queues"
+        );
+    }
+    for queue in QUEUES {
+        let client = absurd::Client::from_pool_with_options(
+            pool.clone(),
+            absurd::ClientOptions {
+                pool: Some(pool.clone()),
+                queue_name: queue.to_owned(),
+                ..absurd::ClientOptions::default()
+            },
+        )?;
+        client
+            .create_queue(None, absurd::CreateQueueOptions::default())
+            .await
+            .with_context(|| format!("create company context Absurd queue {queue}"))?;
+    }
+    Ok(())
+}
+
+/// Check, without changing anything, that every queue [`create_queues`]
+/// creates exists with its tables.
+pub async fn verify_queues(pool: &PgPool) -> Result<()> {
+    if !absurd_installed(pool).await? {
+        bail!(
+            "the absurd schema is missing; apply the session database migrations \
+             (`centaur-api-server migrate`), then run `centaur-company-context migrate`"
+        );
+    }
+    for queue in QUEUES {
+        let registered: bool =
+            sqlx::query_scalar("select exists (select 1 from absurd.queues where queue_name = $1)")
+                .bind(queue)
+                .fetch_one(pool)
+                .await
+                .context("read Absurd queues")?;
+        if !registered {
+            bail!(
+                "company-context queue {queue} does not exist; run \
+                 `centaur-company-context migrate` before starting this version"
+            );
+        }
+        for prefix in QUEUE_TABLE_PREFIXES {
+            let table = format!("absurd.{prefix}{queue}");
+            let present: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+                .bind(&table)
+                .fetch_one(pool)
+                .await?;
+            if !present {
+                bail!(
+                    "company-context queue table {table} is missing; run \
+                     `centaur-company-context migrate` before starting this version"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn absurd_installed(pool: &PgPool) -> Result<bool> {
+    sqlx::query_scalar("select to_regclass('absurd.queues') is not null")
+        .fetch_one(pool)
+        .await
+        .context("look up the absurd schema")
+}
+
+/// Check, without changing anything, that every migration this build carries
+/// for `backend` is applied with the contents it carries.
+///
+/// For a service that starts against a database migrated by a separate step
+/// (`centaur-company-context migrate`) and connects as a role that may not
+/// create objects. Unlike [`migrate`] it issues no DDL and takes no migration
+/// lock. Fails naming the first missing or changed migration, so the service
+/// refuses to start instead of failing on its first query.
+pub async fn verify(conn: &mut PgConnection, backend: TextSearchBackend) -> Result<()> {
+    ensure_text_search_backend(conn, backend).await?;
+    let tracked: bool = sqlx::query_scalar(
+        "select to_regclass('company_context_system._sqlx_migrations') is not null",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !tracked {
+        bail!(
+            "the company-context database has no migration history \
+             (company_context_system._sqlx_migrations is missing); run \
+             `centaur-company-context migrate` against it first"
+        );
+    }
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "select version, success, checksum from company_context_system._sqlx_migrations",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("read company context migration history")?;
+    let mut missing = Vec::new();
+    for migration in backend.migrator().iter() {
+        let version = migration.version;
+        let description = &migration.description;
+        match applied.iter().find(|(applied, _, _)| *applied == version) {
+            None => missing.push(migration),
+            Some((_, false, _)) => bail!(
+                "company-context migration {version} ({description}) is recorded as failed; \
+                 repair it and rerun `centaur-company-context migrate`"
+            ),
+            Some((_, true, checksum)) if *checksum != *migration.checksum => bail!(
+                "company-context migration {version} ({description}) was applied with \
+                 different contents than this build carries"
+            ),
+            Some(_) => {}
+        }
+    }
+    if let Some(first) = missing.first() {
+        bail!(
+            "the company-context database is missing {} migration(s), the first {} ({}); \
+             run `centaur-company-context migrate` before starting this version",
+            missing.len(),
+            first.version,
+            first.description
+        );
+    }
+    Ok(())
 }
 
 /// Apply pending migrations for `backend`, failing without changing the

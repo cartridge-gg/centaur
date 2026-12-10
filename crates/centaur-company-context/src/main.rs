@@ -11,6 +11,8 @@ mod errors;
 mod extraction;
 mod granola;
 mod granola_tasks;
+#[cfg(test)]
+mod premigrated_start_tests;
 mod query;
 mod sampler;
 mod scheduler;
@@ -26,7 +28,7 @@ mod test_support;
 
 use std::sync::Arc;
 
-use absurd::{Client, ClientOptions, CreateQueueOptions, WorkerOptions};
+use absurd::{Client, ClientOptions, WorkerOptions};
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -43,8 +45,9 @@ use uuid::Uuid;
 
 use crate::{
     calendar::CalendarClient,
-    config::{Config, QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME},
+    config::{Config, MigrateArgs, QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME},
     credentials::ConsoleCredentials,
+    database::SchemaStartup,
     drive::DriveClient,
     embeddings::EmbeddingsClient,
     granola::GranolaClient,
@@ -67,9 +70,21 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    if let Some(args) = MigrateArgs::from_command_line() {
+        return migrate(args).await;
+    }
+
     let config = Arc::new(Config::from_args());
     let metrics = telemetry::init_metrics()?;
-    let pool = database::connect_and_migrate(&config.database_url, config.text_search).await?;
+    let schema_startup = config.schema_startup();
+    // Migrates the schema and creates the queues, or with
+    // COMPANY_CONTEXT_MIGRATE_ON_START=false only checks that they are in
+    // place. Nothing after this issues DDL.
+    let pool = database::connect(&config.database_url, config.text_search, schema_startup).await?;
+    match schema_startup {
+        SchemaStartup::Migrate => info!(event = "company_context_schema_migrated"),
+        SchemaStartup::VerifyOnly => info!(event = "company_context_schema_verified"),
+    }
     let credentials = Arc::new(ConsoleCredentials::connect(&config).await?);
     let absurd = Client::from_pool_with_options(
         pool.clone(),
@@ -80,10 +95,6 @@ async fn main() -> Result<()> {
             ..ClientOptions::default()
         },
     )?;
-    absurd
-        .create_queue(None, CreateQueueOptions::default())
-        .await
-        .context("create company context Absurd queue")?;
     let slack_absurd = Client::from_pool_with_options(
         pool.clone(),
         ClientOptions {
@@ -93,10 +104,6 @@ async fn main() -> Result<()> {
             ..ClientOptions::default()
         },
     )?;
-    slack_absurd
-        .create_queue(None, CreateQueueOptions::default())
-        .await
-        .context("create company context Slack Absurd queue")?;
     let slack_thread_absurd = Client::from_pool_with_options(
         pool.clone(),
         ClientOptions {
@@ -106,10 +113,6 @@ async fn main() -> Result<()> {
             ..ClientOptions::default()
         },
     )?;
-    slack_thread_absurd
-        .create_queue(None, CreateQueueOptions::default())
-        .await
-        .context("create company context Slack thread Absurd queue")?;
 
     let drive = DriveClient::new(&config, credentials.clone())?;
     let calendar = CalendarClient::new(&config, credentials.clone())?;
@@ -284,6 +287,20 @@ async fn main() -> Result<()> {
     server.await.context("join HTTP server")??;
     credentials.close().await;
     pool.close().await;
+    Ok(())
+}
+
+/// `centaur-company-context migrate`: apply every schema change the service
+/// needs (its migrations and its Absurd queues) and exit. The step that runs
+/// before a service started with COMPANY_CONTEXT_MIGRATE_ON_START=false.
+async fn migrate(args: MigrateArgs) -> Result<()> {
+    let pool =
+        database::connect(&args.database_url, args.text_search, SchemaStartup::Migrate).await?;
+    pool.close().await;
+    info!(
+        event = "company_context_migrations_applied",
+        text_search = %args.text_search
+    );
     Ok(())
 }
 
