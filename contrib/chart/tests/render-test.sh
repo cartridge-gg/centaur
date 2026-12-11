@@ -3,7 +3,7 @@
 # database Secrets and ServiceAccounts, database TLS and isolated sandboxes;
 # and a sandbox namespace of its own, secrets from mounted files, images by
 # digest, per-workload placement, the sandbox proxy switches and the proxies'
-# own placement. They render the example values and check that each setting
+# own placement and security contexts. They render the example values and check that each setting
 # reaches the pods it is meant for, and that the default render does not
 # change. Needs only helm.
 #
@@ -520,6 +520,32 @@ expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_NODE_SEL
 expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_TOLERATIONS '"[]"'
 expect_env_line "$tmp/proxy-placement-clear.yaml" KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME '""'
 expect_env "$tmp/proxy-placement-clear.yaml" SESSION_SANDBOX_RUNTIME_CLASS_NAME gvisor
+# Proxy security contexts: unset leaves api-rs's restricted-profile default (no
+# variable), set replaces it, and an empty map is passed through to clear it.
+for name in KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT \
+  KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT; do
+  expect_no_env "$tmp/default.yaml" "$name" "the default render"
+done
+cat >"$tmp/proxy-security-values.yaml" <<'VALUES'
+ironProxy:
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+VALUES
+render -f "$tmp/proxy-security-values.yaml" --show-only templates/apirs.yaml >"$tmp/proxy-security.yaml"
+expect_env_line "$tmp/proxy-security.yaml" KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT \
+  '"{\"runAsNonRoot\":true,\"seccompProfile\":{\"type\":\"RuntimeDefault\"}}"'
+expect_env_line "$tmp/proxy-security.yaml" KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT \
+  '"{\"allowPrivilegeEscalation\":false,\"readOnlyRootFilesystem\":true}"'
+expect_no_env "$tmp/proxy-security.yaml" SESSION_SANDBOX_CONTAINER_SECURITY_CONTEXT "proxy security contexts alone"
+render --set-json 'ironProxy.podSecurityContext={}' --set-json 'ironProxy.containerSecurityContext={}' \
+  --show-only templates/apirs.yaml >"$tmp/proxy-security-clear.yaml"
+expect_env_line "$tmp/proxy-security-clear.yaml" KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT '"{}"'
+expect_env_line "$tmp/proxy-security-clear.yaml" KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT '"{}"'
 # The database route: on by default for both database kinds, and gone entirely
 # when switched off.
 grep -q 'name: KUBERNETES_IRON_PROXY_DATABASE_POD_LABEL_SELECTOR$' "$tmp/default.yaml" &&

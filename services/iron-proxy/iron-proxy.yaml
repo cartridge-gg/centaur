@@ -1,3 +1,10 @@
+# Unmanaged mode only: per-sandbox proxies built by api-rs run managed and take
+# their listeners from IRON_* env, all on unprivileged ports. The image runs as
+# a non-root user, so the privileged ports here (DNS :53, and iron-proxy's
+# default transparent HTTP/HTTPS listeners :80/:443) bind only where the
+# runtime sets net.ipv4.ip_unprivileged_port_start low enough, as Docker and
+# containerd 2 do by default, or with dns.listen / proxy.http_listen /
+# proxy.https_listen moved to ports above 1023.
 dns:
   listen: ":53"
   proxy_ip: "127.0.0.1"

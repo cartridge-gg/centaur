@@ -26,8 +26,8 @@ use centaur_iron_proxy::{
 };
 use centaur_sandbox_agent_k8s::{
     AgentSandboxBackend, AgentSandboxConfig, DeploymentRef, GitHubTokenRef, IronControlSettings,
-    IronProxyConfig, OtlpEgressTarget, SecurityContext, SshProxyConfig, StateVolumeConfig,
-    Toleration, ToolSource, ToolsConfig,
+    IronProxyConfig, OtlpEgressTarget, PodSecurityContext, SecurityContext, SshProxyConfig,
+    StateVolumeConfig, Toleration, ToolSource, ToolsConfig,
 };
 use centaur_sandbox_core::{Mount, MountKind, ResourceRequirements, SandboxSpec};
 use centaur_sandbox_manager::{SandboxReaperConfig, WarmPoolConfig};
@@ -2920,6 +2920,25 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME"
     )]
     iron_proxy_runtime_class_name: Option<String>,
+    /// Pod-level `securityContext` of the per-sandbox proxy pods, as a JSON
+    /// Kubernetes `PodSecurityContext`. Unset, they run as the image's
+    /// non-root user (`runAsNonRoot`, `runAsUser`/`runAsGroup`/`fsGroup`
+    /// 65532, RuntimeDefault seccomp); set, it replaces that default, and
+    /// empty or `{}` gives them none.
+    #[arg(
+        long = "kubernetes-iron-proxy-pod-security-context",
+        env = "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT"
+    )]
+    iron_proxy_pod_security_context_json: Option<String>,
+    /// `securityContext` of the proxy container, as a JSON Kubernetes
+    /// `SecurityContext`. Unset, it has no privilege escalation, drops every
+    /// capability and uses RuntimeDefault seccomp; set, it replaces that
+    /// default, and empty or `{}` gives it none.
+    #[arg(
+        long = "kubernetes-iron-proxy-container-security-context",
+        env = "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT"
+    )]
+    iron_proxy_container_security_context_json: Option<String>,
     #[command(flatten)]
     ca: IronProxyCaArgs,
     #[command(flatten)]
@@ -2995,6 +3014,27 @@ impl IronProxyArgs {
         })
     }
 
+    /// `KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT`: `None` when unset (the
+    /// built-in default stays), `Some(None)` for blank or `{}`, otherwise the
+    /// proxies' own. Invalid input fails startup.
+    fn pod_security_context(&self) -> Result<Option<Option<PodSecurityContext>>, ServerError> {
+        security_context_override(
+            self.iron_proxy_pod_security_context_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT",
+            "PodSecurityContext",
+        )
+    }
+
+    /// `KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT`, read like
+    /// [`Self::pod_security_context`].
+    fn container_security_context(&self) -> Result<Option<Option<SecurityContext>>, ServerError> {
+        security_context_override(
+            self.iron_proxy_container_security_context_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT",
+            "SecurityContext",
+        )
+    }
+
     /// Fails at startup, not at the first sandbox, when SSH is misconfigured.
     fn ssh_config(&self) -> Result<Option<SshProxyConfig>, ServerError> {
         if !self.ssh_enabled {
@@ -3055,6 +3095,12 @@ impl IronProxyArgs {
             .iron_proxy_runtime_class_name
             .as_deref()
             .map(|name| non_empty(Some(name)).map(ToOwned::to_owned));
+        if let Some(security_context) = self.pod_security_context()? {
+            config.pod_security_context = security_context;
+        }
+        if let Some(security_context) = self.container_security_context()? {
+            config.container_security_context = security_context;
+        }
 
         self.source.apply_to_config(&mut config);
         config.fragments = harness_fragments;
@@ -3424,6 +3470,32 @@ fn harness_auth_mode_env(engine: &HarnessType) -> Option<String> {
         // iron-proxy placeholder injection; no dedicated auth-mode env.
         HarnessType::Hermes => None,
     }
+}
+
+/// A security-context override for the proxy pods: `None` when unset (the
+/// built-in default stays), `Some(None)` for blank or an empty object (no
+/// security context at all), otherwise the typed value. Wrongly typed fields
+/// fail startup; unknown keys are ignored by the typed parse.
+fn security_context_override<T>(
+    raw: Option<&str>,
+    env: &str,
+    kind: &str,
+) -> Result<Option<Option<T>>, ServerError>
+where
+    T: serde::de::DeserializeOwned + Default + PartialEq,
+{
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(Some(None));
+    }
+    let value = serde_json::from_str::<T>(raw).map_err(|error| {
+        ServerError::UnsupportedConfig(format!(
+            "{env} must be a Kubernetes {kind} JSON object: {error}"
+        ))
+    })?;
+    Ok(Some((value != T::default()).then_some(value)))
 }
 
 fn parse_host_port(value: &str) -> Option<u16> {
@@ -5651,6 +5723,8 @@ mod tests {
             "KUBERNETES_IRON_PROXY_DATABASE_ROUTE",
             "KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS",
             "KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME",
+            "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT",
+            "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT",
             "KUBERNETES_CONTROL_PLANE_NAMESPACE",
         ] {
             assert!(names.contains(name), "no argument reads {name}");
@@ -5810,6 +5884,89 @@ mod tests {
             &["--kubernetes-iron-proxy-tolerations", "{}"][..],
         ] {
             assert!(parse(invalid).sandbox.iron_proxy.to_config().is_err());
+        }
+    }
+
+    #[test]
+    fn iron_proxy_security_context_defaults_to_non_root_and_can_be_replaced() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--kubernetes-firewall-ca-secret-name",
+                "centaur-firewall-ca",
+                "--kubernetes-firewall-ca-key-secret-name",
+                "centaur-firewall-ca-key",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+
+        // Unset: the built-in non-root default.
+        let unset = parse(&[]).sandbox.iron_proxy.to_config().unwrap();
+        assert_eq!(
+            unset.pod_security_context,
+            Some(centaur_sandbox_agent_k8s::default_iron_proxy_pod_security_context())
+        );
+        assert_eq!(
+            unset.container_security_context,
+            Some(centaur_sandbox_agent_k8s::default_iron_proxy_container_security_context())
+        );
+        let pod = unset.pod_security_context.unwrap();
+        assert_eq!(pod.run_as_non_root, Some(true));
+        assert_eq!(pod.run_as_user, Some(65532));
+
+        // Set: replaces the default.
+        let set = parse(&[
+            "--kubernetes-iron-proxy-pod-security-context",
+            r#"{"runAsNonRoot":true,"runAsUser":1000700000,"seccompProfile":{"type":"RuntimeDefault"}}"#,
+            "--kubernetes-iron-proxy-container-security-context",
+            r#"{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}}"#,
+        ])
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        let pod = set.pod_security_context.unwrap();
+        assert_eq!(pod.run_as_user, Some(1_000_700_000));
+        assert_eq!(pod.run_as_group, None);
+        assert_eq!(pod.fs_group, None);
+        let container = set.container_security_context.unwrap();
+        assert_eq!(container.read_only_root_filesystem, Some(true));
+        assert_eq!(container.seccomp_profile, None);
+
+        // Empty: no security context at all.
+        for empty in ["{}", "", "  "] {
+            let cleared = parse(&[
+                "--kubernetes-iron-proxy-pod-security-context",
+                empty,
+                "--kubernetes-iron-proxy-container-security-context",
+                empty,
+            ])
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+            assert_eq!(cleared.pod_security_context, None, "{empty:?}");
+            assert_eq!(cleared.container_security_context, None, "{empty:?}");
+        }
+
+        for invalid in [
+            &["--kubernetes-iron-proxy-pod-security-context", "[]"][..],
+            &[
+                "--kubernetes-iron-proxy-pod-security-context",
+                r#"{"runAsUser":"root"}"#,
+            ][..],
+            &[
+                "--kubernetes-iron-proxy-container-security-context",
+                "not json",
+            ][..],
+        ] {
+            assert!(
+                parse(invalid).sandbox.iron_proxy.to_config().is_err(),
+                "{invalid:?}"
+            );
         }
     }
 

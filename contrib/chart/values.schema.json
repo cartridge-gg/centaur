@@ -141,7 +141,9 @@
           "type": ["array", "null"],
           "items": { "type": "object" }
         },
-        "runtimeClassName": { "type": ["string", "null"] }
+        "runtimeClassName": { "type": ["string", "null"] },
+        "podSecurityContext": { "type": ["object", "null"] },
+        "containerSecurityContext": { "type": ["object", "null"] }
       }
     },
     "toolServer": {

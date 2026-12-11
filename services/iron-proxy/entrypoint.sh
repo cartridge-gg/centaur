@@ -22,6 +22,13 @@ if [ ! -f "$CA_MOUNT_DIR/ca-cert.pem" ] || [ ! -f "$CA_MOUNT_DIR/ca-key.pem" ]; 
     exit 1
 fi
 
+# The image runs as a non-root user; a key projected with a mode that user
+# cannot read (and no fsGroup to grant it) is a configuration error.
+if [ ! -r "$CA_MOUNT_DIR/ca-cert.pem" ] || [ ! -r "$CA_MOUNT_DIR/ca-key.pem" ]; then
+    log_json "error" "ca_unreadable" "CA files at $CA_MOUNT_DIR are not readable by uid $(id -u); refusing to start"
+    exit 1
+fi
+
 cp "$CA_MOUNT_DIR/ca-cert.pem" "$CA_CERT"
 cp "$CA_MOUNT_DIR/ca-key.pem" "$CA_KEY"
 chmod 600 "$CA_KEY"

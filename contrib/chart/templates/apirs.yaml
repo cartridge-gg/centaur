@@ -636,6 +636,16 @@ it (empty gives the proxies none). */}}
             - name: KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME
               value: {{ .Values.ironProxy.runtimeClassName | quote }}
 {{- end }}
+{{- /* Security contexts of the proxy pods. Left out (or null), api-rs applies
+its own restricted-profile default; set, even empty, replaces it. */}}
+{{- if and (not (kindIs "invalid" .Values.ironProxy.podSecurityContext)) (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT")) }}
+            - name: KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT
+              value: {{ toJson .Values.ironProxy.podSecurityContext | quote }}
+{{- end }}
+{{- if and (not (kindIs "invalid" .Values.ironProxy.containerSecurityContext)) (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT")) }}
+            - name: KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT
+              value: {{ toJson .Values.ironProxy.containerSecurityContext | quote }}
+{{- end }}
 {{- if and .Values.ironProxy.resources (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_RESOURCES")) }}
             - name: KUBERNETES_IRON_PROXY_RESOURCES
               value: {{ toJson .Values.ironProxy.resources | quote }}

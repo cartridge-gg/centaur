@@ -637,8 +637,9 @@ default scheduling.
 api-rs as `SESSION_SANDBOX_HOST_USERS` and
 `SESSION_SANDBOX_CONTAINER_SECURITY_CONTEXT`. The former sets the sandbox
 Pod's `hostUsers`; the latter accepts a Kubernetes `SecurityContext` for the
-agent container. Neither changes the paired iron-proxy pod, and the container
-setting does not change bootstrap init containers. Defaults omit both fields.
+agent container. Neither changes the paired iron-proxy pod (see
+`ironProxy.podSecurityContext` below), and the container setting does not
+change bootstrap init containers. Defaults omit both fields.
 
 For example, request an isolated Pod user namespace and a non-root agent:
 
@@ -664,6 +665,54 @@ configured profile, using the same reconciliation as ServiceAccount changes.
 This includes warm pods and active sessions, and applies when reverting a
 profile as well. Schedule these changes after active turns finish. Leaving
 both options unset preserves existing default sandboxes.
+
+### Run Under the Pod Security `restricted` Profile
+
+The per-sandbox iron-proxy pods meet the `restricted` profile by default. They
+run as the image's non-root user (uid and gid 65532) with `runAsNonRoot`,
+RuntimeDefault seccomp, no privilege escalation and every capability dropped,
+and every port they listen on is above 1023, so they need neither
+`NET_BIND_SERVICE` nor the `net.ipv4.ip_unprivileged_port_start` sysctl. The
+DNS-interception server iron-proxy can run is switched off: sandboxes reach
+their proxy through `HTTP_PROXY`/`HTTPS_PROXY`, not through DNS.
+
+`ironProxy.podSecurityContext` and `ironProxy.containerSecurityContext` replace
+those defaults (api-rs reads them as
+`KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT` and
+`KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT`). For example, on a platform
+that assigns each namespace its own range of user ids, leave the ids to it:
+
+```yaml
+ironProxy:
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+```
+
+The proxy writes only to its own `emptyDir` volumes and reads its CA from a
+projected Secret, so any non-root user works. Unlike sandbox pods, proxy pods
+are created fresh for each sandbox, so a change applies to new proxies without
+draining running ones.
+
+Sandbox pods are a separate matter: with default values the agent container
+has no security context and does not meet `restricted` (the bootstrap init
+containers already do). The fields `restricted` checks can be set with
+`sandbox.containerSecurityContext` (see above). Without privilege escalation
+the agent's `sudo` no longer works, so check that your harnesses and tools do
+not rely on it first:
+
+```yaml
+sandbox:
+  containerSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+    seccompProfile:
+      type: RuntimeDefault
+```
 
 ### Use an External PostgreSQL
 
