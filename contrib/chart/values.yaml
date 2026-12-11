@@ -134,6 +134,28 @@ ironProxy:
   #     operator: Exists
   #     effect: NoSchedule
   # runtimeClassName: ""
+  # Security contexts of the per-sandbox proxy pods. Left unset (the default),
+  # api-rs gives them one that meets the Pod Security `restricted` profile:
+  #   podSecurityContext:
+  #     runAsNonRoot: true
+  #     runAsUser: 65532        # the iron-proxy image's own non-root user
+  #     runAsGroup: 65532
+  #     fsGroup: 65532
+  #     seccompProfile: {type: RuntimeDefault}
+  #   containerSecurityContext:
+  #     allowPrivilegeEscalation: false
+  #     capabilities: {drop: [ALL]}
+  #     seccompProfile: {type: RuntimeDefault}
+  # A key set here replaces that default as a whole (it is not merged), and an
+  # empty map gives the proxies none. Set podSecurityContext without runAsUser
+  # and fsGroup where the platform assigns user ids itself (for example from a
+  # per-namespace range). The proxies listen only on ports above 1023, so they
+  # need no capability and no sysctl. Takes effect only with an api-rs that
+  # reads KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT and
+  # KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT; an older api-rs runs the
+  # proxies as the image's user with the container context above.
+  # podSecurityContext: {}
+  # containerSecurityContext: {}
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into

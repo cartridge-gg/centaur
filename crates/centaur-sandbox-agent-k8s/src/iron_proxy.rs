@@ -7,10 +7,10 @@ use centaur_sandbox_core::{
 };
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource,
-    EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSpec, Probe, ProjectedVolumeSource,
-    ResourceClaim as K8sResourceClaim, ResourceRequirements as K8sResourceRequirements,
-    SecretEnvSource, SecretProjection, SecurityContext, Service, ServicePort, ServiceSpec, Volume,
-    VolumeMount, VolumeProjection,
+    EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSecurityContext, PodSpec, Probe,
+    ProjectedVolumeSource, ResourceClaim as K8sResourceClaim,
+    ResourceRequirements as K8sResourceRequirements, SecretEnvSource, SecretProjection,
+    SecurityContext, Service, ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -44,8 +44,23 @@ const PROXY_HEALTH_PORT: u16 = 9090;
 // env vars instead. The CA paths match where the entrypoint copies the
 // mounted CA secret.
 const PROXY_TUNNEL_PORT: u16 = 8080;
-const PROXY_DNS_LISTEN: &str = ":53";
+// Sandboxes reach the proxy only through HTTP(S)_PROXY on the tunnel port, so
+// the DNS-interception server and the transparent HTTP/HTTPS listeners are
+// never used. iron-proxy would otherwise bind them on :53, :80 and :443, which
+// a process without CAP_NET_BIND_SERVICE (the container drops ALL) can bind
+// only where the runtime lowers `net.ipv4.ip_unprivileged_port_start`. DNS is
+// switched off, and the HTTP/HTTPS listeners, which iron-proxy always starts,
+// bind unprivileged loopback ports that no Service or NetworkPolicy exposes.
+// The DNS address and proxy IP stay set so an image that predates
+// `IRON_DNS_ENABLED` still starts without a privileged port.
+const PROXY_DNS_ENABLED: &str = "false";
+const PROXY_DNS_LISTEN: &str = "127.0.0.1:5353";
 const PROXY_DNS_PROXY_IP: &str = "127.0.0.1";
+const PROXY_HTTP_LISTEN: &str = "127.0.0.1:8081";
+const PROXY_HTTPS_LISTEN: &str = "127.0.0.1:8443";
+/// User and group the proxy pods run as by default: the non-root user the
+/// `services/iron-proxy` image declares (`USER 65532:65532`).
+pub const IRON_PROXY_DEFAULT_UID: i64 = 65532;
 const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
@@ -154,6 +169,51 @@ pub struct IronProxyConfig {
     pub node_selector: Option<BTreeMap<String, String>>,
     pub tolerations: Option<Vec<k8s_openapi::api::core::v1::Toleration>>,
     pub runtime_class_name: Option<Option<String>>,
+    /// Pod-level security context of the proxy pods. Defaults to
+    /// [`default_iron_proxy_pod_security_context`] (non-root as
+    /// [`IRON_PROXY_DEFAULT_UID`], RuntimeDefault seccomp); `None` omits it.
+    pub pod_security_context: Option<PodSecurityContext>,
+    /// Security context of the proxy container. Defaults to
+    /// [`default_iron_proxy_container_security_context`] (no privilege
+    /// escalation, every capability dropped, RuntimeDefault seccomp); `None`
+    /// omits it.
+    pub container_security_context: Option<SecurityContext>,
+}
+
+/// The proxy pods' default pod security context. With
+/// [`default_iron_proxy_container_security_context`] it meets the Pod Security
+/// `restricted` profile: the proxy runs as a fixed non-root user and group,
+/// and `fsGroup` keeps the mounted CA readable by that group whatever file
+/// mode the projection is given.
+pub fn default_iron_proxy_pod_security_context() -> PodSecurityContext {
+    PodSecurityContext {
+        run_as_non_root: Some(true),
+        run_as_user: Some(IRON_PROXY_DEFAULT_UID),
+        run_as_group: Some(IRON_PROXY_DEFAULT_UID),
+        fs_group: Some(IRON_PROXY_DEFAULT_UID),
+        seccomp_profile: Some(runtime_default_seccomp()),
+        ..Default::default()
+    }
+}
+
+/// The proxy container's default security context.
+pub fn default_iron_proxy_container_security_context() -> SecurityContext {
+    SecurityContext {
+        allow_privilege_escalation: Some(false),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".to_owned()]),
+            ..Default::default()
+        }),
+        seccomp_profile: Some(runtime_default_seccomp()),
+        ..Default::default()
+    }
+}
+
+fn runtime_default_seccomp() -> k8s_openapi::api::core::v1::SeccompProfile {
+    k8s_openapi::api::core::v1::SeccompProfile {
+        type_: "RuntimeDefault".to_owned(),
+        ..Default::default()
+    }
 }
 
 impl IronProxyConfig {
@@ -206,6 +266,8 @@ impl IronProxyConfig {
             node_selector: None,
             tolerations: None,
             runtime_class_name: None,
+            pod_security_context: Some(default_iron_proxy_pod_security_context()),
+            container_security_context: Some(default_iron_proxy_container_security_context()),
         }
     }
 }
@@ -1699,6 +1761,7 @@ fn build_iron_proxy_pod(
                 .then(|| scheduling.tolerations.to_vec()),
             runtime_class_name: runtime_class,
             priority_class_name: priority_class,
+            security_context: iron_proxy.pod_security_context.clone(),
             ..Default::default()
         }),
         ..Default::default()
@@ -1723,18 +1786,7 @@ fn iron_proxy_container(
         // the same 150s failure tolerance.
         readiness_probe: Some(health_probe(Some(1), Some(150))),
         liveness_probe: Some(health_probe(None, None)),
-        security_context: Some(SecurityContext {
-            allow_privilege_escalation: Some(false),
-            capabilities: Some(Capabilities {
-                drop: Some(vec!["ALL".to_owned()]),
-                ..Default::default()
-            }),
-            seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
-                type_: "RuntimeDefault".to_owned(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
+        security_context: iron_proxy.container_security_context.clone(),
         volume_mounts: Some(vec![
             // Writable config dir for the entrypoint's CA copy; no proxy.yaml
             // is rendered in managed mode.
@@ -1819,8 +1871,11 @@ fn iron_proxy_env_vars(
             "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
             PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
         ),
+        ("IRON_DNS_ENABLED", PROXY_DNS_ENABLED.to_owned()),
         ("IRON_DNS_LISTEN", PROXY_DNS_LISTEN.to_owned()),
         ("IRON_DNS_PROXY_IP", PROXY_DNS_PROXY_IP.to_owned()),
+        ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
+        ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
         ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
         ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
         ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
@@ -4313,6 +4368,256 @@ mod tests {
             iron_proxy.control_plane_pod_peer(iron_proxy.api_pod_labels.clone()),
             pod_peer(iron_proxy.api_pod_labels.clone())
         );
+    }
+
+    fn default_proxy_pod() -> Pod {
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        let mut resolved = resolved();
+        resolved.pg = Some(ResolvedPg {
+            listen: format!("0.0.0.0:{PG_LISTENER_PORT}"),
+            port: PG_LISTENER_PORT,
+            user: "user".to_owned(),
+            password: "password".to_owned(),
+        });
+        build_iron_proxy_pod(
+            &SandboxId::new("asbx-test"),
+            &IronProxyConfig::new("proxy:test", "ca-cert", "ca-key"),
+            &resolved,
+            &sync,
+            no_scheduling(),
+        )
+    }
+
+    /// The checks of the Pod Security `restricted` profile (Kubernetes
+    /// v1.25+) that a proxy pod's spec can fail, each judged on the
+    /// container's effective value (its own, else the pod's).
+    fn restricted_violations(pod: &Pod) -> Vec<String> {
+        let spec = pod.spec.as_ref().unwrap();
+        let pod_sc = spec.security_context.clone().unwrap_or_default();
+        let mut violations = Vec::new();
+        if spec.host_network == Some(true)
+            || spec.host_pid == Some(true)
+            || spec.host_ipc == Some(true)
+        {
+            violations.push("host namespaces".to_owned());
+        }
+        for volume in spec.volumes.iter().flatten() {
+            let allowed = volume.empty_dir.is_some()
+                || volume.projected.is_some()
+                || volume.secret.is_some()
+                || volume.config_map.is_some()
+                || volume.downward_api.is_some()
+                || volume.persistent_volume_claim.is_some()
+                || volume.ephemeral.is_some()
+                || volume.csi.is_some();
+            if !allowed {
+                violations.push(format!("volume {} type", volume.name));
+            }
+        }
+        for sysctl in pod_sc.sysctls.iter().flatten() {
+            violations.push(format!("sysctl {}", sysctl.name));
+        }
+        if pod_sc.run_as_user == Some(0) {
+            violations.push("pod runAsUser 0".to_owned());
+        }
+        let containers = spec
+            .containers
+            .iter()
+            .chain(spec.init_containers.iter().flatten());
+        for container in containers {
+            let sc = container.security_context.clone().unwrap_or_default();
+            let name = &container.name;
+            if sc.privileged == Some(true) {
+                violations.push(format!("{name}: privileged"));
+            }
+            if sc.allow_privilege_escalation != Some(false) {
+                violations.push(format!("{name}: allowPrivilegeEscalation != false"));
+            }
+            if sc.run_as_non_root.or(pod_sc.run_as_non_root) != Some(true) {
+                violations.push(format!("{name}: runAsNonRoot != true"));
+            }
+            if sc.run_as_user.or(pod_sc.run_as_user) == Some(0) {
+                violations.push(format!("{name}: runAsUser 0"));
+            }
+            let seccomp = sc
+                .seccomp_profile
+                .as_ref()
+                .or(pod_sc.seccomp_profile.as_ref())
+                .map(|profile| profile.type_.as_str());
+            if !matches!(seccomp, Some("RuntimeDefault" | "Localhost")) {
+                violations.push(format!("{name}: seccompProfile {seccomp:?}"));
+            }
+            let capabilities = sc.capabilities.unwrap_or_default();
+            if !capabilities
+                .drop
+                .iter()
+                .flatten()
+                .any(|capability| capability == "ALL")
+            {
+                violations.push(format!("{name}: capabilities do not drop ALL"));
+            }
+            for added in capabilities.add.iter().flatten() {
+                if added != "NET_BIND_SERVICE" {
+                    violations.push(format!("{name}: adds {added}"));
+                }
+            }
+            for port in container.ports.iter().flatten() {
+                if port.host_port.is_some_and(|port| port != 0) {
+                    violations.push(format!("{name}: hostPort"));
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn iron_proxy_pod_meets_the_restricted_profile_by_default() {
+        let pod = default_proxy_pod();
+        assert_eq!(restricted_violations(&pod), Vec::<String>::new());
+
+        let spec = pod.spec.unwrap();
+        let pod_sc = spec.security_context.unwrap();
+        assert_eq!(pod_sc.run_as_non_root, Some(true));
+        assert_eq!(pod_sc.run_as_user, Some(IRON_PROXY_DEFAULT_UID));
+        assert_eq!(pod_sc.run_as_group, Some(IRON_PROXY_DEFAULT_UID));
+        assert_eq!(pod_sc.fs_group, Some(IRON_PROXY_DEFAULT_UID));
+        assert_eq!(
+            pod_sc.seccomp_profile.map(|profile| profile.type_),
+            Some("RuntimeDefault".to_owned())
+        );
+        // The container's own hardening is unchanged.
+        let container_sc = spec.containers[0].security_context.clone().unwrap();
+        assert_eq!(container_sc.allow_privilege_escalation, Some(false));
+        assert_eq!(
+            container_sc.capabilities.unwrap().drop,
+            Some(vec!["ALL".to_owned()])
+        );
+        assert_eq!(
+            container_sc.seccomp_profile.map(|profile| profile.type_),
+            Some("RuntimeDefault".to_owned())
+        );
+    }
+
+    #[test]
+    fn iron_proxy_pod_without_a_pod_security_context_is_not_restricted() {
+        // The check above is not vacuous: the pod-level default is what makes
+        // the pod admissible.
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.pod_security_context = None;
+        let pod = build_iron_proxy_pod(
+            &SandboxId::new("asbx-test"),
+            &iron_proxy,
+            &resolved(),
+            &ProxySyncEnv {
+                proxy_id: "iprx_test".to_owned(),
+                control_url: "http://console:3000".to_owned(),
+                token: "proxy-token".to_owned(),
+            },
+            no_scheduling(),
+        );
+        assert!(pod.spec.as_ref().unwrap().security_context.is_none());
+        assert_eq!(
+            restricted_violations(&pod),
+            vec!["iron-proxy: runAsNonRoot != true".to_owned()]
+        );
+    }
+
+    #[test]
+    fn iron_proxy_pod_takes_configured_security_contexts() {
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.pod_security_context = Some(PodSecurityContext {
+            run_as_non_root: Some(true),
+            run_as_user: Some(1_000_700_000),
+            ..Default::default()
+        });
+        iron_proxy.container_security_context = Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            ..Default::default()
+        });
+        let spec = build_iron_proxy_pod(
+            &SandboxId::new("asbx-test"),
+            &iron_proxy,
+            &resolved(),
+            &sync,
+            no_scheduling(),
+        )
+        .spec
+        .unwrap();
+        assert_eq!(spec.security_context, iron_proxy.pod_security_context);
+        assert_eq!(
+            spec.containers[0].security_context,
+            iron_proxy.container_security_context
+        );
+
+        iron_proxy.pod_security_context = None;
+        iron_proxy.container_security_context = None;
+        let spec = build_iron_proxy_pod(
+            &SandboxId::new("asbx-test"),
+            &iron_proxy,
+            &resolved(),
+            &sync,
+            no_scheduling(),
+        )
+        .spec
+        .unwrap();
+        assert!(spec.security_context.is_none());
+        assert!(spec.containers[0].security_context.is_none());
+    }
+
+    #[test]
+    fn iron_proxy_binds_no_privileged_port() {
+        // A process with every capability dropped cannot bind below 1024
+        // unless the runtime lowers net.ipv4.ip_unprivileged_port_start, so
+        // every listener the managed proxy is told to bind, and every
+        // container port, must be 1024 or above.
+        let pod = default_proxy_pod();
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        let env: BTreeMap<&str, &str> = container
+            .env
+            .iter()
+            .flatten()
+            .map(|var| (var.name.as_str(), var.value.as_deref().unwrap_or("")))
+            .collect();
+
+        // DNS interception is off; nothing routes sandbox DNS to the proxy.
+        assert_eq!(env.get("IRON_DNS_ENABLED"), Some(&"false"));
+        // iron-proxy always starts its transparent HTTP/HTTPS listeners (on
+        // :80/:443 unless told otherwise); they stay on loopback.
+        assert_eq!(env.get("IRON_PROXY_HTTP_LISTEN"), Some(&"127.0.0.1:8081"));
+        assert_eq!(env.get("IRON_PROXY_HTTPS_LISTEN"), Some(&"127.0.0.1:8443"));
+
+        let listeners = [
+            "IRON_DNS_LISTEN",
+            "IRON_PROXY_HTTP_LISTEN",
+            "IRON_PROXY_HTTPS_LISTEN",
+            "IRON_PROXY_TUNNEL_LISTEN",
+            "IRON_MANAGEMENT_LISTEN",
+            PG_LISTEN_ENV,
+        ];
+        for name in listeners {
+            let listen = env.get(name).unwrap_or_else(|| panic!("{name} unset"));
+            let port = listen_port(listen).unwrap_or_else(|| panic!("{name}={listen}"));
+            assert!(port >= 1024, "{name}={listen} is a privileged port");
+        }
+        // A listener added later is checked here too.
+        for name in env.keys().filter(|name| name.ends_with("_LISTEN")) {
+            assert!(listeners.contains(name), "unchecked listener {name}");
+        }
+        // Container ports include the metrics/health listener (iron-proxy's
+        // default :9090, not set by env).
+        for port in container.ports.iter().flatten() {
+            assert!(port.container_port >= 1024, "{port:?}");
+        }
     }
 
     #[test]

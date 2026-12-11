@@ -30,8 +30,11 @@ use tokio::time::{Instant, sleep};
 
 pub use crd_migration::{CrdMigrationError, DeploymentRef, install_agent_sandbox_crds};
 pub use generated::agents_x_k8s_io as crd;
-pub use iron_proxy::IronProxyConfig;
-pub use k8s_openapi::api::core::v1::{SecurityContext, Toleration};
+pub use iron_proxy::{
+    IRON_PROXY_DEFAULT_UID, IronProxyConfig, default_iron_proxy_container_security_context,
+    default_iron_proxy_pod_security_context,
+};
+pub use k8s_openapi::api::core::v1::{PodSecurityContext, SecurityContext, Toleration};
 pub use ssh::SshProxyConfig;
 pub use tools::{GitHubTokenRef, ToolSource, ToolsConfig};
 
