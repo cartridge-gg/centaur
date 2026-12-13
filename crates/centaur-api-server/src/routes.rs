@@ -50,7 +50,7 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
-    mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
+    mcp::{McpIapAuth, mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
     types::{
@@ -77,6 +77,9 @@ pub struct AppState {
     console_write_db: Option<PgPool>,
     /// Rust-issued Console sessions, when the console API layer is enabled.
     console_session: Option<ConsoleSessionConfig>,
+    /// Set when `/mcp` takes its identity from Google IAP's signed header. It
+    /// is then the only way in: the MCP bearer is not read.
+    mcp_iap: Option<Arc<McpIapAuth>>,
 }
 
 #[derive(Clone)]
@@ -95,7 +98,19 @@ impl AppState {
             console_db: None,
             console_write_db: None,
             console_session: None,
+            mcp_iap: None,
         }
+    }
+
+    /// Makes `/mcp` admit a caller by Google IAP's signed header only. See
+    /// [`McpIapAuth`].
+    pub fn with_mcp_iap(mut self, auth: McpIapAuth) -> Self {
+        self.mcp_iap = Some(Arc::new(auth));
+        self
+    }
+
+    pub(crate) fn mcp_iap(&self) -> Option<&McpIapAuth> {
+        self.mcp_iap.as_deref()
     }
 
     /// Enables the browser-facing Console layer. Mounted only when configured.
@@ -389,16 +404,20 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             .fallback(crate::console::fallback);
     }
     if mcp_enabled() {
-        app = app
-            .route("/mcp", post(mcp_post).get(mcp_get))
-            .route(
-                "/.well-known/oauth-protected-resource",
-                get(mcp_protected_resource_metadata),
-            )
-            .route(
-                "/.well-known/oauth-protected-resource/mcp",
-                get(mcp_protected_resource_metadata),
-            );
+        app = app.route("/mcp", post(mcp_post).get(mcp_get));
+        // The metadata tells a client where to get an MCP bearer. In IAP mode
+        // no such bearer exists, so the metadata is not served.
+        if state.mcp_iap().is_none() {
+            app = app
+                .route(
+                    "/.well-known/oauth-protected-resource",
+                    get(mcp_protected_resource_metadata),
+                )
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp",
+                    get(mcp_protected_resource_metadata),
+                );
+        }
     }
     let app = if state.auth().api_clients_enabled() {
         app.route("/oauth/token", post(issue_api_client_token))

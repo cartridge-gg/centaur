@@ -623,8 +623,14 @@ fn decode_claims(id_token: &str) -> Result<Map<String, Value>, ()> {
         .ok_or(())
 }
 
+/// The email domains a sign-in may have (`CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`),
+/// lowercased. Empty means no limit for an SSO sign-in.
+pub(super) fn email_domains() -> Vec<String> {
+    env_list("SSO_EMAIL_DOMAINS")
+}
+
 fn sso_email_allowed(email: Option<&str>) -> bool {
-    let domains = env_list("SSO_EMAIL_DOMAINS");
+    let domains = email_domains();
     if domains.is_empty() {
         return true;
     }

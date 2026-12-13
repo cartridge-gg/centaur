@@ -36,6 +36,6 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     auth_pages::sandbox(routes)
 }
 
-pub(crate) fn pages(router: Router<AppState>) -> Router<AppState> {
-    auth_pages::pages(oauth::pages(router))
+pub(crate) fn pages(router: Router<AppState>, mcp_oauth: bool) -> Router<AppState> {
+    auth_pages::pages(oauth::pages(router), mcp_oauth)
 }
