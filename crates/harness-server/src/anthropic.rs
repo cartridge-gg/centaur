@@ -318,12 +318,19 @@ impl AnthropicEventNormalizer {
                 ..
             } => {
                 let tool_use_result = tool_use_result.as_ref();
-                let results = message
+                let results: Vec<NormalizedToolResult> = message
                     .content
                     .into_iter()
                     .filter_map(|block| block.into_tool_result(tool_use_result))
                     .collect();
-                NormalizedEvent::ToolResults(results)
+                // A user event without tool results (a string task
+                // notification, null content) is not a tool step: it must not
+                // flush the assistant message that is still streaming.
+                if results.is_empty() {
+                    NormalizedEvent::Ignored
+                } else {
+                    NormalizedEvent::ToolResults(results)
+                }
             }
             AnthropicStreamEvent::Result {
                 subtype,
@@ -676,7 +683,27 @@ mod tests {
         ));
         assert!(matches!(
             AnthropicEventNormalizer::default().normalize(event),
-            NormalizedEvent::ToolResults(results) if results.is_empty()
+            NormalizedEvent::Ignored
+        ));
+    }
+
+    #[test]
+    fn user_event_with_string_task_notification_content_parses_and_is_ignored() {
+        let line = r#"{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        let event = AnthropicStreamEvent::parse_json_line(line).expect("string user content");
+        assert!(matches!(
+            AnthropicEventNormalizer::default().normalize(event),
+            NormalizedEvent::Ignored
+        ));
+    }
+
+    #[test]
+    fn user_event_with_null_content_is_ignored() {
+        let line = r#"{"type":"user","message":{"role":"user","content":null}}"#;
+        let event = AnthropicStreamEvent::parse_json_line(line).expect("null user content");
+        assert!(matches!(
+            AnthropicEventNormalizer::default().normalize(event),
+            NormalizedEvent::Ignored
         ));
     }
 
