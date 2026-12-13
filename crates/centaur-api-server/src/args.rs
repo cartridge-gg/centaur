@@ -30,8 +30,8 @@ use centaur_iron_proxy::{
 };
 use centaur_sandbox_agent_k8s::{
     AgentSandboxBackend, AgentSandboxConfig, DeploymentRef, GitHubTokenRef, IronControlSettings,
-    IronProxyConfig, OtlpEgressTarget, SecurityContext, SshProxyConfig, StateVolumeConfig,
-    Toleration, ToolSource, ToolsConfig,
+    IronProxyConfig, OtlpEgressTarget, PodSecurityContext, SecurityContext, SshProxyConfig,
+    StateVolumeConfig, Toleration, ToolSource, ToolsConfig,
 };
 use centaur_sandbox_core::{Mount, MountKind, ResourceRequirements, SandboxSpec};
 use centaur_sandbox_manager::{SandboxReaperConfig, WarmPoolConfig};
@@ -2943,6 +2943,38 @@ struct IronProxyArgs {
         default_value_t = 5432
     )]
     database_port: u16,
+    /// Whether per-sandbox proxies get a Postgres listener and a route to the
+    /// core database. `false` drops every database rule from their policies.
+    #[arg(
+        long = "kubernetes-iron-proxy-database-route",
+        env = "KUBERNETES_IRON_PROXY_DATABASE_ROUTE",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    iron_proxy_database_route: bool,
+    /// Whether the per-sandbox policies allow DNS to `kube-system`. `false`
+    /// when a namespace-wide policy grants DNS instead.
+    #[arg(
+        long = "kubernetes-iron-proxy-cluster-dns-egress",
+        env = "KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    iron_proxy_cluster_dns_egress: bool,
+    /// ServiceAccount the per-sandbox proxy pods run as. Unset leaves the
+    /// namespace default.
+    #[arg(
+        long = "kubernetes-iron-proxy-service-account-name",
+        env = "KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME"
+    )]
+    iron_proxy_service_account_name: Option<String>,
+    /// Namespace of the control-plane pods, when sandboxes run in a
+    /// namespace of their own. Unset means they share the sandbox namespace.
+    #[arg(
+        long = "kubernetes-control-plane-namespace",
+        env = "KUBERNETES_CONTROL_PLANE_NAMESPACE"
+    )]
+    sandbox_control_plane_namespace: Option<String>,
     /// Per-sandbox iron-proxy container resources as a JSON Kubernetes
     /// `ResourceRequirements` object.
     #[arg(
@@ -2950,6 +2982,52 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_RESOURCES"
     )]
     resources_json: Option<String>,
+    /// Node selector of the per-sandbox proxy pods, as a JSON object of label
+    /// key/value pairs. Unset, they take the sandbox's
+    /// (`SESSION_SANDBOX_NODE_SELECTOR`); set, it replaces it, and empty or
+    /// `{}` gives them none. Lets operators schedule proxies apart from
+    /// sandboxes.
+    #[arg(
+        long = "kubernetes-iron-proxy-node-selector",
+        env = "KUBERNETES_IRON_PROXY_NODE_SELECTOR"
+    )]
+    iron_proxy_node_selector_json: Option<String>,
+    /// Tolerations of the per-sandbox proxy pods, as a JSON array in the
+    /// Kubernetes toleration shape. Unset, they take the sandbox's
+    /// (`SESSION_SANDBOX_TOLERATIONS`); set, it replaces them, and empty or
+    /// `[]` gives them none.
+    #[arg(
+        long = "kubernetes-iron-proxy-tolerations",
+        env = "KUBERNETES_IRON_PROXY_TOLERATIONS"
+    )]
+    iron_proxy_tolerations_json: Option<String>,
+    /// `runtimeClassName` of the per-sandbox proxy pods. Unset, they take the
+    /// sandbox's (`SESSION_SANDBOX_RUNTIME_CLASS_NAME`); set, it replaces it,
+    /// and empty gives them none (the cluster default).
+    #[arg(
+        long = "kubernetes-iron-proxy-runtime-class-name",
+        env = "KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME"
+    )]
+    iron_proxy_runtime_class_name: Option<String>,
+    /// Pod-level `securityContext` of the per-sandbox proxy pods, as a JSON
+    /// Kubernetes `PodSecurityContext`. Unset, they run as the image's
+    /// non-root user (`runAsNonRoot`, `runAsUser`/`runAsGroup`/`fsGroup`
+    /// 65532, RuntimeDefault seccomp); set, it replaces that default, and
+    /// empty or `{}` gives them none.
+    #[arg(
+        long = "kubernetes-iron-proxy-pod-security-context",
+        env = "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT"
+    )]
+    iron_proxy_pod_security_context_json: Option<String>,
+    /// `securityContext` of the proxy container, as a JSON Kubernetes
+    /// `SecurityContext`. Unset, it has no privilege escalation, drops every
+    /// capability and uses RuntimeDefault seccomp; set, it replaces that
+    /// default, and empty or `{}` gives it none.
+    #[arg(
+        long = "kubernetes-iron-proxy-container-security-context",
+        env = "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT"
+    )]
+    iron_proxy_container_security_context_json: Option<String>,
     #[command(flatten)]
     ca: IronProxyCaArgs,
     #[command(flatten)]
@@ -3004,6 +3082,61 @@ struct IronProxyArgs {
 }
 
 impl IronProxyArgs {
+    /// `KUBERNETES_IRON_PROXY_NODE_SELECTOR`: `None` when unset (proxies take
+    /// the sandbox's), otherwise the proxies' own, empty for blank or `{}`.
+    /// Invalid input fails startup, as for the sandbox's.
+    fn node_selector(&self) -> Result<Option<BTreeMap<String, String>>, ServerError> {
+        let Some(raw) = self.iron_proxy_node_selector_json.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(Some(BTreeMap::new()));
+        }
+        serde_json::from_str(raw).map(Some).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "KUBERNETES_IRON_PROXY_NODE_SELECTOR must be a JSON object of string \
+                 key/value pairs: {error}"
+            ))
+        })
+    }
+
+    /// `KUBERNETES_IRON_PROXY_TOLERATIONS`: `None` when unset (proxies take
+    /// the sandbox's), otherwise the proxies' own, empty for blank or `[]`.
+    fn tolerations(&self) -> Result<Option<Vec<Toleration>>, ServerError> {
+        let Some(raw) = self.iron_proxy_tolerations_json.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        serde_json::from_str(raw).map(Some).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "KUBERNETES_IRON_PROXY_TOLERATIONS must be a JSON array of tolerations: {error}"
+            ))
+        })
+    }
+
+    /// `KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT`: `None` when unset (the
+    /// built-in default stays), `Some(None)` for blank or `{}`, otherwise the
+    /// proxies' own. Invalid input fails startup.
+    fn pod_security_context(&self) -> Result<Option<Option<PodSecurityContext>>, ServerError> {
+        security_context_override(
+            self.iron_proxy_pod_security_context_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT",
+            "PodSecurityContext",
+        )
+    }
+
+    /// `KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT`, read like
+    /// [`Self::pod_security_context`].
+    fn container_security_context(&self) -> Result<Option<Option<SecurityContext>>, ServerError> {
+        security_context_override(
+            self.iron_proxy_container_security_context_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT",
+            "SecurityContext",
+        )
+    }
+
     /// Fails at startup, not at the first sandbox, when SSH is misconfigured.
     fn ssh_config(&self) -> Result<Option<SshProxyConfig>, ServerError> {
         if !self.ssh_enabled {
@@ -3051,7 +3184,25 @@ impl IronProxyArgs {
         config.database_namespace =
             non_empty(self.database_namespace.as_deref()).map(ToOwned::to_owned);
         config.database_port = self.database_port;
+        config.database_route = self.iron_proxy_database_route;
+        config.cluster_dns_egress = self.iron_proxy_cluster_dns_egress;
+        config.service_account_name =
+            non_empty(self.iron_proxy_service_account_name.as_deref()).map(ToOwned::to_owned);
+        config.control_plane_namespace =
+            non_empty(self.sandbox_control_plane_namespace.as_deref()).map(ToOwned::to_owned);
         config.ssh = self.ssh_config()?;
+        config.node_selector = self.node_selector()?;
+        config.tolerations = self.tolerations()?;
+        config.runtime_class_name = self
+            .iron_proxy_runtime_class_name
+            .as_deref()
+            .map(|name| non_empty(Some(name)).map(ToOwned::to_owned));
+        if let Some(security_context) = self.pod_security_context()? {
+            config.pod_security_context = security_context;
+        }
+        if let Some(security_context) = self.container_security_context()? {
+            config.container_security_context = security_context;
+        }
 
         self.source.apply_to_config(&mut config);
         config.fragments = harness_fragments;
@@ -3430,6 +3581,32 @@ fn harness_auth_mode_env(engine: &HarnessType) -> Option<String> {
         // iron-proxy placeholder injection; no dedicated auth-mode env.
         HarnessType::Hermes => None,
     }
+}
+
+/// A security-context override for the proxy pods: `None` when unset (the
+/// built-in default stays), `Some(None)` for blank or an empty object (no
+/// security context at all), otherwise the typed value. Wrongly typed fields
+/// fail startup; unknown keys are ignored by the typed parse.
+fn security_context_override<T>(
+    raw: Option<&str>,
+    env: &str,
+    kind: &str,
+) -> Result<Option<Option<T>>, ServerError>
+where
+    T: serde::de::DeserializeOwned + Default + PartialEq,
+{
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(Some(None));
+    }
+    let value = serde_json::from_str::<T>(raw).map_err(|error| {
+        ServerError::UnsupportedConfig(format!(
+            "{env} must be a Kubernetes {kind} JSON object: {error}"
+        ))
+    })?;
+    Ok(Some((value != T::default()).then_some(value)))
 }
 
 fn parse_host_port(value: &str) -> Option<u16> {
@@ -5389,6 +5566,79 @@ mod tests {
     }
 
     #[test]
+    fn iron_proxy_namespace_and_policy_switches_are_read_from_the_environment() {
+        let argv = [
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--kubernetes-firewall-ca-secret-name",
+            "centaur-firewall-ca",
+            "--kubernetes-firewall-ca-key-secret-name",
+            "centaur-firewall-ca-key",
+        ];
+        let defaults = Args::try_parse_from(argv)
+            .unwrap()
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+        assert!(defaults.database_route);
+        assert!(defaults.cluster_dns_egress);
+        assert_eq!(defaults.service_account_name, None);
+        assert_eq!(defaults.control_plane_namespace, None);
+
+        // Each variable operators set for these (for example through
+        // `apiRs.extraEnv`) must be the env of an argument, or it is silently
+        // unread.
+        fn env_names(command: &clap::Command, names: &mut BTreeSet<String>) {
+            names.extend(
+                command
+                    .get_arguments()
+                    .filter_map(|arg| arg.get_env())
+                    .map(|env| env.to_string_lossy().into_owned()),
+            );
+            for sub in command.get_subcommands() {
+                env_names(sub, names);
+            }
+        }
+        let mut names = BTreeSet::new();
+        env_names(&<Args as clap::CommandFactory>::command(), &mut names);
+        for name in [
+            "KUBERNETES_IRON_PROXY_DATABASE_ROUTE",
+            "KUBERNETES_IRON_PROXY_CLUSTER_DNS_EGRESS",
+            "KUBERNETES_IRON_PROXY_SERVICE_ACCOUNT_NAME",
+            "KUBERNETES_IRON_PROXY_POD_SECURITY_CONTEXT",
+            "KUBERNETES_IRON_PROXY_CONTAINER_SECURITY_CONTEXT",
+            "KUBERNETES_CONTROL_PLANE_NAMESPACE",
+        ] {
+            assert!(names.contains(name), "no argument reads {name}");
+        }
+
+        let config = Args::try_parse_from(argv.into_iter().chain([
+            "--kubernetes-iron-proxy-database-route",
+            "false",
+            "--kubernetes-iron-proxy-cluster-dns-egress",
+            "false",
+            "--kubernetes-iron-proxy-service-account-name",
+            "sandbox-proxy",
+            "--kubernetes-control-plane-namespace",
+            "control",
+        ]))
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        assert!(!config.database_route);
+        assert!(!config.cluster_dns_egress);
+        assert_eq!(
+            config.service_account_name.as_deref(),
+            Some("sandbox-proxy")
+        );
+        assert_eq!(config.control_plane_namespace.as_deref(), Some("control"));
+    }
+
+    #[test]
     fn iron_proxy_ssh_requires_a_valid_seed_at_startup() {
         let parse = |extra: &[&str]| {
             let mut argv = vec![
@@ -5435,6 +5685,176 @@ mod tests {
         let ssh = on.ssh.expect("SSH enabled");
         assert!(!format!("{ssh:?}").contains("test-only-seed"));
         assert!(!on.extra_env.keys().any(|name| name.starts_with("IRON_SSH")));
+    }
+
+    #[test]
+    fn iron_proxy_placement_parses_from_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let _env = EnvGuard::set(&[
+            ("KUBERNETES_IRON_PROXY_NODE_SELECTOR", r#"{"pool":"proxy"}"#),
+            (
+                "KUBERNETES_IRON_PROXY_TOLERATIONS",
+                r#"[{"key":"example.com/proxy","operator":"Exists","effect":"NoSchedule"}]"#,
+            ),
+            ("KUBERNETES_IRON_PROXY_RUNTIME_CLASS_NAME", "runc"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--kubernetes-firewall-ca-secret-name",
+            "centaur-firewall-ca",
+            "--kubernetes-firewall-ca-key-secret-name",
+            "centaur-firewall-ca-key",
+        ])
+        .unwrap();
+
+        let config = args.sandbox.iron_proxy.to_config().unwrap();
+        assert_eq!(
+            config.node_selector,
+            Some(BTreeMap::from([("pool".to_owned(), "proxy".to_owned())]))
+        );
+        let tolerations = config.tolerations.expect("tolerations set");
+        assert_eq!(tolerations.len(), 1);
+        assert_eq!(tolerations[0].key.as_deref(), Some("example.com/proxy"));
+        assert_eq!(config.runtime_class_name, Some(Some("runc".to_owned())));
+        // The sandbox's own settings are untouched.
+        assert!(args.sandbox.node_selector().unwrap().is_empty());
+        assert!(args.sandbox.tolerations().unwrap().is_empty());
+        assert!(args.sandbox.runtime_class_name.is_none());
+    }
+
+    #[test]
+    fn iron_proxy_placement_inherits_unless_set_and_can_be_cleared() {
+        // Other tests set the placement env vars; hold the lock so `unset`
+        // really sees none.
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--kubernetes-firewall-ca-secret-name",
+                "centaur-firewall-ca",
+                "--kubernetes-firewall-ca-key-secret-name",
+                "centaur-firewall-ca-key",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+
+        let unset = parse(&[]).sandbox.iron_proxy.to_config().unwrap();
+        assert!(unset.node_selector.is_none());
+        assert!(unset.tolerations.is_none());
+        assert!(unset.runtime_class_name.is_none());
+
+        for (selector, tolerations) in [("{}", "[]"), ("", "")] {
+            let cleared = parse(&[
+                "--kubernetes-iron-proxy-node-selector",
+                selector,
+                "--kubernetes-iron-proxy-tolerations",
+                tolerations,
+                "--kubernetes-iron-proxy-runtime-class-name",
+                "",
+            ])
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+            assert_eq!(cleared.node_selector, Some(BTreeMap::new()));
+            assert_eq!(cleared.tolerations, Some(Vec::new()));
+            assert_eq!(cleared.runtime_class_name, Some(None));
+        }
+
+        for invalid in [
+            &["--kubernetes-iron-proxy-node-selector", "[]"][..],
+            &["--kubernetes-iron-proxy-tolerations", "{}"][..],
+        ] {
+            assert!(parse(invalid).sandbox.iron_proxy.to_config().is_err());
+        }
+    }
+
+    #[test]
+    fn iron_proxy_security_context_defaults_to_non_root_and_can_be_replaced() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--kubernetes-firewall-ca-secret-name",
+                "centaur-firewall-ca",
+                "--kubernetes-firewall-ca-key-secret-name",
+                "centaur-firewall-ca-key",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+
+        // Unset: the built-in non-root default.
+        let unset = parse(&[]).sandbox.iron_proxy.to_config().unwrap();
+        assert_eq!(
+            unset.pod_security_context,
+            Some(centaur_sandbox_agent_k8s::default_iron_proxy_pod_security_context())
+        );
+        assert_eq!(
+            unset.container_security_context,
+            Some(centaur_sandbox_agent_k8s::default_iron_proxy_container_security_context())
+        );
+        let pod = unset.pod_security_context.unwrap();
+        assert_eq!(pod.run_as_non_root, Some(true));
+        assert_eq!(pod.run_as_user, Some(65532));
+
+        // Set: replaces the default.
+        let set = parse(&[
+            "--kubernetes-iron-proxy-pod-security-context",
+            r#"{"runAsNonRoot":true,"runAsUser":1000700000,"seccompProfile":{"type":"RuntimeDefault"}}"#,
+            "--kubernetes-iron-proxy-container-security-context",
+            r#"{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}}"#,
+        ])
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        let pod = set.pod_security_context.unwrap();
+        assert_eq!(pod.run_as_user, Some(1_000_700_000));
+        assert_eq!(pod.run_as_group, None);
+        assert_eq!(pod.fs_group, None);
+        let container = set.container_security_context.unwrap();
+        assert_eq!(container.read_only_root_filesystem, Some(true));
+        assert_eq!(container.seccomp_profile, None);
+
+        // Empty: no security context at all.
+        for empty in ["{}", "", "  "] {
+            let cleared = parse(&[
+                "--kubernetes-iron-proxy-pod-security-context",
+                empty,
+                "--kubernetes-iron-proxy-container-security-context",
+                empty,
+            ])
+            .sandbox
+            .iron_proxy
+            .to_config()
+            .unwrap();
+            assert_eq!(cleared.pod_security_context, None, "{empty:?}");
+            assert_eq!(cleared.container_security_context, None, "{empty:?}");
+        }
+
+        for invalid in [
+            &["--kubernetes-iron-proxy-pod-security-context", "[]"][..],
+            &[
+                "--kubernetes-iron-proxy-pod-security-context",
+                r#"{"runAsUser":"root"}"#,
+            ][..],
+            &[
+                "--kubernetes-iron-proxy-container-security-context",
+                "not json",
+            ][..],
+        ] {
+            assert!(
+                parse(invalid).sandbox.iron_proxy.to_config().is_err(),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

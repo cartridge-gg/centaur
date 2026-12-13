@@ -29,8 +29,11 @@ use tokio::time::{Instant, sleep};
 
 pub use crd_migration::{CrdMigrationError, DeploymentRef, install_agent_sandbox_crds};
 pub use generated::agents_x_k8s_io as crd;
-pub use iron_proxy::IronProxyConfig;
-pub use k8s_openapi::api::core::v1::{SecurityContext, Toleration};
+pub use iron_proxy::{
+    IRON_PROXY_DEFAULT_UID, IronProxyConfig, default_iron_proxy_container_security_context,
+    default_iron_proxy_pod_security_context,
+};
+pub use k8s_openapi::api::core::v1::{PodSecurityContext, SecurityContext, Toleration};
 pub use ssh::SshProxyConfig;
 pub use tools::{GitHubTokenRef, ToolSource, ToolsConfig};
 
@@ -85,7 +88,9 @@ pub struct AgentSandboxConfig {
     pub container_security_context: Option<SecurityContext>,
     pub image_pull_policy: Option<String>,
     pub image_pull_secrets: Vec<String>,
-    /// Node steering for every sandbox pod **and** its paired iron-proxy pod.
+    /// Node steering for every sandbox pod **and** its paired iron-proxy pod
+    /// (`node_selector`, `tolerations` and `runtime_class_name` reach the
+    /// proxy unless [`IronProxyConfig`] sets the proxy's own).
     /// `Sandbox.spec.podTemplate.spec` already accepts `nodeSelector`,
     /// `tolerations`, and `runtimeClassName`; without wiring these through
     /// api-rs, chart values such as `sandbox.runtimeClassName` are inert
