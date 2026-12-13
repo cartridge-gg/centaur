@@ -59,6 +59,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 
