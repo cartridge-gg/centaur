@@ -2,6 +2,8 @@
 
 Connect Codex, Claude Code, and other MCP clients to the tools approved for your Centaur principal. Each Centaur deployment has its own MCP URL, normally ending in `/mcp`.
 
+The steps below use the OAuth sign-in, which is the default. A deployment can make Google Cloud IAP the only sign-in for `/mcp` (`apiRs.mcpAuth: iap`). Then the OAuth sign-in is off, and the client must send a credential that IAP accepts. See [MCP behind Google IAP](../../docs/pages/operate/mcp-behind-iap.mdx).
+
 ## Running Tools
 
 Centaur serves `/mcp` through Code Mode. It is on by default; operators can turn it off with `apiRs.mcpEnabled: false` (`CENTAUR_MCP_ENABLED=false`). Centaur exposes four stable MCP tools while the connector catalog behind them changes dynamically:
