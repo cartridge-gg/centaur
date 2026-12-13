@@ -258,7 +258,46 @@ pub(crate) fn run_app_server<H: HarnessServer>(harness: &H) -> Result<()> {
 fn initial_blocks_thread_state<H: HarnessServer>(harness: &H) -> Result<ThreadState> {
     let cwd = env::current_dir()?;
     let params = ThreadStartParams::default();
-    Ok(harness.thread_state(&params, cwd))
+    let mut state = harness.thread_state(&params, cwd);
+    // Resume the session of an earlier process on the same state volume.
+    if let Some(file) = harness.persisted_session_file()
+        && let Some(id) = read_persisted_session_id(&file)
+    {
+        if harness.session_resumable(&id, &state.cwd) {
+            state.harness_session_id = Some(id);
+        } else {
+            eprintln!(
+                "harness-server: persisted session {id} has no transcript; starting a new session"
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    Ok(state)
+}
+
+fn read_persisted_session_id(path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let id = contents.trim();
+    (!id.is_empty() && id.lines().count() == 1).then(|| id.to_owned())
+}
+
+/// Keeps the session id for the next process, when the harness persists it.
+fn persist_session_id<H: HarnessServer>(harness: &H, session_id: &str) {
+    let Some(file) = harness.persisted_session_file() else {
+        return;
+    };
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&file, format!("{session_id}\n"))
+    };
+    if let Err(error) = write() {
+        eprintln!(
+            "harness-server: failed to persist session id to {}: {error}",
+            file.display()
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1537,6 +1576,9 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
     for normalized in normalized_events {
         telemetry.observe_normalized(&normalized);
         if let Some(session_id) = normalized.session_id() {
+            if state.harness_session_id.as_deref() != Some(session_id) {
+                persist_session_id(harness, session_id);
+            }
             state.harness_session_id = Some(session_id.to_string());
         }
         for notification in normalizer.process_event(&normalized)? {
@@ -1759,6 +1801,20 @@ pub(crate) fn write_blocks_error<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persisted_session_id_is_one_non_empty_line() {
+        let dir = temp_upload_dir();
+        let file = dir.join("centaur-session-id");
+        assert_eq!(read_persisted_session_id(&file), None);
+        std::fs::write(&file, "sess-1\n").unwrap();
+        assert_eq!(read_persisted_session_id(&file).as_deref(), Some("sess-1"));
+        std::fs::write(&file, "sess-1\nsess-2\n").unwrap();
+        assert_eq!(read_persisted_session_id(&file), None);
+        std::fs::write(&file, "\n").unwrap();
+        assert_eq!(read_persisted_session_id(&file), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn temp_upload_dir() -> PathBuf {
         let path = env::temp_dir().join(format!("harness-server-test-{}", Uuid::new_v4().simple()));

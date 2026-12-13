@@ -73,6 +73,14 @@ pub(crate) fn absolute_path(path: PathBuf) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+/// True for an env flag set to 1, true, yes or on.
+pub(crate) fn env_flag_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 pub(crate) fn default_codex_home() -> PathBuf {
     env::var_os("HOME")
         .map(PathBuf::from)
