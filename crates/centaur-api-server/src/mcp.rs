@@ -22,6 +22,9 @@ use crate::{
 };
 
 mod codemode;
+// The `/mcp` IAP mode that uses this module is the next change.
+#[allow(dead_code)]
+mod iap;
 mod sessions;
 
 #[cfg(test)]
