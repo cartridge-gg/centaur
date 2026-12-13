@@ -718,4 +718,88 @@ mod tests {
         );
         cleanup(conn, schema).await;
     }
+
+    /// Provider failover reads and writes `provider_health`, which no
+    /// upstream migration creates: a deployment that turns failover on
+    /// supplies it as an extension migration. Without the table the store's
+    /// queries fail with an error (callers log it and treat every provider as
+    /// healthy); with the extension applied they work, and a verify-only start
+    /// accepts the database.
+    #[tokio::test]
+    async fn provider_health_extension_supplies_the_failover_table() {
+        let Some((mut conn, schema)) = database().await else {
+            return;
+        };
+        let url = std::env::var("SESSION_EXTENSION_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
+            .or_else(|_| std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL"))
+            .unwrap();
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", schema.as_str())]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let store = crate::PgSessionStore::new(pool.clone());
+        let codex = crate::HarnessType::Codex;
+
+        assert!(store.exhausted_providers().await.is_err());
+        assert!(store.provider_exhausted_until(&codex).await.is_err());
+
+        let bundle = Bundle::parse(
+            &serde_json::json!({
+                "namespace": "deployment",
+                "migrations": [{
+                    "version": 202612010001_i64,
+                    "description": "provider health",
+                    "sql": "CREATE TABLE IF NOT EXISTS provider_health (\
+                        harness text PRIMARY KEY, exhausted_until timestamptz NOT NULL, \
+                        last_signal_at timestamptz NOT NULL DEFAULT now(), \
+                        detail text NOT NULL DEFAULT '', \
+                        remaining_percent double precision, \
+                        remaining_checked_at timestamptz);"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(verify(&mut conn, Some(&bundle)).await.is_err());
+        run(&mut conn, core(false), Some(&bundle)).await.unwrap();
+        verify(&mut conn, Some(&bundle)).await.unwrap();
+
+        let until = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+        store
+            .mark_provider_exhausted(&codex, until, "quota")
+            .await
+            .unwrap();
+        let exhausted = store.exhausted_providers().await.unwrap();
+        assert_eq!(exhausted.len(), 1);
+        assert_eq!(exhausted[0].0, codex.to_string());
+        assert!(
+            store
+                .provider_exhausted_until(&codex)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store
+            .record_provider_remaining(&codex, Some(42.0))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .provider_remaining(std::time::Duration::from_secs(60))
+                .await
+                .unwrap(),
+            vec![(codex.to_string(), 42.0)]
+        );
+        assert!(store.clear_provider_exhausted(&codex, "ok").await.unwrap());
+        assert!(store.exhausted_providers().await.unwrap().is_empty());
+
+        pool.close().await;
+        cleanup(conn, schema).await;
+    }
 }

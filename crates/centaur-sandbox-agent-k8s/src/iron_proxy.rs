@@ -3559,6 +3559,79 @@ mod tests {
         assert!(pod_spec.runtime_class_name.is_none());
     }
 
+    /// A shared claim mounted into a restricted sandbox keeps the sandbox's
+    /// placement and container security context, and the proxy pod, which
+    /// mounts no claim, keeps its own placement and restricted defaults.
+    #[test]
+    fn shared_claims_keep_restricted_sandbox_and_proxy_placement() {
+        let mut sandbox = sandbox_with_placement();
+        sandbox.host_users = Some(false);
+        sandbox.container_security_context = Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            run_as_non_root: Some(true),
+            capabilities: Some(k8s_openapi::api::core::v1::Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
+                ..Default::default()
+            }),
+            seccomp_profile: Some(k8s_openapi::api::core::v1::SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let spec = centaur_sandbox_core::SandboxSpec::new("agent:test").mount(
+            centaur_sandbox_core::Mount::new(
+                centaur_sandbox_core::MountKind::NamedVolume("team-shared".to_owned()),
+                "/home/agent/shared",
+            )
+            .shared(),
+        );
+
+        let sandbox_pod =
+            crate::build_agent_sandbox(&SandboxId::new("asbx-test"), &spec, &sandbox).unwrap();
+        let pod = serde_json::to_value(&sandbox_pod.spec.pod_template.spec).unwrap();
+        assert_eq!(
+            pod["volumes"][0]["persistentVolumeClaim"]["claimName"],
+            "team-shared"
+        );
+        assert_eq!(
+            pod["containers"][0]["volumeMounts"][0]["mountPath"],
+            "/home/agent/shared"
+        );
+        assert_eq!(pod["securityContext"]["fsGroup"], 1001);
+        assert_eq!(pod["hostUsers"], false);
+        let container = &pod["containers"][0]["securityContext"];
+        assert_eq!(container["runAsNonRoot"], true);
+        assert_eq!(container["allowPrivilegeEscalation"], false);
+        assert_eq!(container["capabilities"]["drop"], json!(["ALL"]));
+        assert_eq!(container["seccompProfile"]["type"], "RuntimeDefault");
+        assert_eq!(pod["nodeSelector"], json!({"pool": "sandbox"}));
+        assert_eq!(pod["runtimeClassName"], "gvisor");
+        assert_eq!(pod["tolerations"][0]["key"], "example.com/sandbox");
+
+        let mut iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        iron_proxy.node_selector = Some(BTreeMap::from([("pool".to_owned(), "proxy".to_owned())]));
+        let proxy = proxy_pod_spec(&sandbox, &iron_proxy);
+        assert_eq!(
+            proxy.node_selector,
+            Some(BTreeMap::from([("pool".to_owned(), "proxy".to_owned())]))
+        );
+        assert_eq!(proxy.runtime_class_name.as_deref(), Some("gvisor"));
+        assert!(
+            proxy
+                .volumes
+                .iter()
+                .flatten()
+                .all(|volume| volume.persistent_volume_claim.is_none())
+        );
+        let proxy_security = proxy.security_context.unwrap();
+        assert_eq!(proxy_security.run_as_non_root, Some(true));
+        assert_eq!(
+            proxy_security.seccomp_profile.map(|profile| profile.type_),
+            Some("RuntimeDefault".to_owned())
+        );
+    }
+
     #[test]
     fn deployment_ready_requires_observed_generation_updated_and_ready_replicas() {
         use k8s_openapi::api::apps::v1::DeploymentStatus;

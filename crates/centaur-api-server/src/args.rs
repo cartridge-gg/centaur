@@ -1031,6 +1031,7 @@ const SERVER_FILE_SECRETS: &[&str] = &[
     "CENTAUR_CONSOLE_INITIAL_USER_EMAIL",
     "CENTAUR_CONSOLE_INITIAL_USER_PASSWORD",
     "CENTAUR_SSH_SEED",
+    "SESSION_PROVIDER_HEALTH_TOKEN",
     // Code Mode turn-token signing key (PKCS#8 PEM, Ed25519).
     TOKEN_SIGNING_KEY_ENV,
     "OPENAI_API_KEY",
@@ -1460,7 +1461,8 @@ struct SandboxArgs {
     /// Bearer token for the health URLs.
     #[arg(
         long = "session-provider-health-token",
-        env = "SESSION_PROVIDER_HEALTH_TOKEN"
+        env = "SESSION_PROVIDER_HEALTH_TOKEN",
+        hide_env_values = true
     )]
     provider_health_token: Option<String>,
     #[arg(
