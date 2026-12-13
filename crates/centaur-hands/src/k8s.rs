@@ -68,6 +68,10 @@ const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
 /// The sidecar's management API, as for sandbox iron-proxies; the chart's
 /// NetworkPolicies open the same port.
 const PROXY_MANAGEMENT_PORT: u16 = 9092;
+/// The non-root uid/gid the `services/iron-proxy` image declares. Set on the
+/// sidecar explicitly so the pod passes the Pod Security restricted profile,
+/// as the hand container does with its own uid.
+const PROXY_UID: i64 = 65532;
 
 const PROXY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_ACK_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -680,6 +684,9 @@ impl KubernetesHandInfra {
                     drop: Some(vec!["ALL".to_owned()]),
                     ..Default::default()
                 }),
+                run_as_group: Some(PROXY_UID),
+                run_as_non_root: Some(true),
+                run_as_user: Some(PROXY_UID),
                 seccomp_profile: Some(SeccompProfile {
                     type_: "RuntimeDefault".to_owned(),
                     ..Default::default()
@@ -995,6 +1002,160 @@ mod tests {
     }
     use super::*;
     use crate::model::new_hand_id;
+
+    fn test_infra() -> KubernetesHandInfra {
+        let client = Client::try_from(kube::Config::new(
+            "http://127.0.0.1:1".parse().expect("test cluster URL"),
+        ))
+        .expect("kube client");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        KubernetesHandInfra::new(
+            client,
+            IronControlClient::new(pool),
+            HandK8sConfig {
+                namespace: "hands".to_owned(),
+                image: "hand:test".to_owned(),
+                image_pull_policy: None,
+                image_pull_secrets: Vec::new(),
+                iron_proxy_image: "iron-proxy:test".to_owned(),
+                iron_proxy_image_pull_policy: None,
+                iron_proxy_resources: None,
+                iron_proxy_env_from_secret_names: Vec::new(),
+                iron_proxy_extra_env: BTreeMap::new(),
+                iron_proxy_upstream_deny_cidrs: Vec::new(),
+                ca_cert_secret_name: "ca-cert".to_owned(),
+                ca_cert_secret_key: "tls.crt".to_owned(),
+                ca_key_secret_name: "ca-key".to_owned(),
+                ca_key_secret_key: "tls.key".to_owned(),
+                control_url: "http://proxy-sync:8080".to_owned(),
+                bootstrap_principal: "bootstrap".to_owned(),
+                resources: None,
+                extra_env: BTreeMap::new(),
+                node_selector: BTreeMap::new(),
+                tolerations: Vec::new(),
+                runtime_class_name: None,
+                priority_class_name: None,
+                pod_annotations: BTreeMap::new(),
+            },
+        )
+    }
+
+    /// The Pod Security "restricted" profile's checks, applied to the pod as
+    /// built: every container non-root with no escalation, every capability
+    /// dropped and a RuntimeDefault or Localhost seccomp profile (set on the
+    /// container or inherited from the pod), and no host access.
+    fn restricted_profile_violations(pod: &Pod) -> Vec<String> {
+        let spec = pod.spec.as_ref().expect("pod spec");
+        let pod_sc = spec.security_context.clone().unwrap_or_default();
+        let mut violations = Vec::new();
+        if spec.host_network == Some(true)
+            || spec.host_pid == Some(true)
+            || spec.host_ipc == Some(true)
+        {
+            violations.push("host namespaces".to_owned());
+        }
+        if pod_sc.run_as_user == Some(0) {
+            violations.push("pod runAsUser 0".to_owned());
+        }
+        for volume in spec.volumes.iter().flatten() {
+            let allowed = volume.secret.is_some()
+                || volume.empty_dir.is_some()
+                || volume.projected.is_some()
+                || volume.config_map.is_some()
+                || volume.downward_api.is_some()
+                || volume.persistent_volume_claim.is_some()
+                || volume.ephemeral.is_some()
+                || volume.csi.is_some();
+            if !allowed {
+                violations.push(format!("volume {} has a disallowed type", volume.name));
+            }
+        }
+        let containers = spec
+            .init_containers
+            .iter()
+            .flatten()
+            .chain(spec.containers.iter());
+        for container in containers {
+            let name = &container.name;
+            let sc = container.security_context.clone().unwrap_or_default();
+            if sc.privileged == Some(true) {
+                violations.push(format!("{name}: privileged"));
+            }
+            if sc.allow_privilege_escalation != Some(false) {
+                violations.push(format!("{name}: allowPrivilegeEscalation"));
+            }
+            let caps = sc.capabilities.clone().unwrap_or_default();
+            if !caps.drop.iter().flatten().any(|cap| cap == "ALL") {
+                violations.push(format!("{name}: capabilities not dropped"));
+            }
+            if caps
+                .add
+                .iter()
+                .flatten()
+                .any(|cap| cap != "NET_BIND_SERVICE")
+            {
+                violations.push(format!("{name}: capabilities added"));
+            }
+            if sc.run_as_non_root.or(pod_sc.run_as_non_root) != Some(true) {
+                violations.push(format!("{name}: runAsNonRoot"));
+            }
+            if sc.run_as_user == Some(0) {
+                violations.push(format!("{name}: runAsUser 0"));
+            }
+            let seccomp = sc
+                .seccomp_profile
+                .as_ref()
+                .or(pod_sc.seccomp_profile.as_ref())
+                .map(|profile| profile.type_.as_str());
+            if !matches!(seccomp, Some("RuntimeDefault" | "Localhost")) {
+                violations.push(format!("{name}: seccompProfile {seccomp:?}"));
+            }
+            if container
+                .ports
+                .iter()
+                .flatten()
+                .any(|port| port.host_port.is_some())
+            {
+                violations.push(format!("{name}: hostPort"));
+            }
+        }
+        violations
+    }
+
+    #[tokio::test]
+    async fn hand_pods_pass_the_restricted_pod_security_profile() {
+        let infra = test_infra();
+        let id = new_hand_id();
+        let pod = infra.build_pod(
+            &pod_name_for_hand(&id),
+            &secret_name_for_hand(&id),
+            &KubernetesHandInfra::labels(&id),
+        );
+        assert_eq!(restricted_profile_violations(&pod), Vec::<String>::new());
+
+        let spec = pod.spec.expect("pod spec");
+        let context = |name: &str| {
+            spec.containers
+                .iter()
+                .find(|container| container.name == name)
+                .and_then(|container| container.security_context.clone())
+                .unwrap_or_else(|| panic!("{name} security context"))
+        };
+        let hand = context("hand");
+        assert_eq!(hand.run_as_non_root, Some(true));
+        assert_eq!(hand.run_as_user, Some(1001));
+        let proxy = context("iron-proxy");
+        assert_eq!(proxy.run_as_non_root, Some(true));
+        assert_eq!(proxy.run_as_user, Some(PROXY_UID));
+        assert_eq!(proxy.run_as_group, Some(PROXY_UID));
+        assert_eq!(proxy.allow_privilege_escalation, Some(false));
+        assert_eq!(
+            proxy.seccomp_profile.map(|profile| profile.type_),
+            Some("RuntimeDefault".to_owned())
+        );
+    }
 
     #[test]
     fn hand_ids_become_dns_label_safe_pod_names() {
