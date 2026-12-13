@@ -21,11 +21,12 @@ use crate::{
     routes::{AppState, header_value},
 };
 
+mod auth;
 mod codemode;
-// The `/mcp` IAP mode that uses this module is the next change.
-#[allow(dead_code)]
 mod iap;
 mod sessions;
+
+pub use auth::{McpAuthConfig, McpIapAuth, McpIapConfig};
 
 #[cfg(test)]
 pub(crate) static MCP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -113,8 +114,18 @@ pub(crate) async fn mcp_post(
     headers: HeaderMap,
     Json(request): Json<McpJsonRpcRequest>,
 ) -> Result<Response, ApiError> {
-    let Some(principal) = authenticate_mcp_bearer(&headers)? else {
-        return Ok(mcp_unauthorized(&headers));
+    let principal = if let Some(iap) = state.mcp_iap() {
+        // IAP mode. The signed header is the only way in: a request that has
+        // none is refused, whatever bearer it carries.
+        match iap.authenticate(&state, &headers).await {
+            Ok(principal) => principal,
+            Err(refused) => return Ok(refused),
+        }
+    } else {
+        let Some(principal) = authenticate_mcp_bearer(&headers)? else {
+            return Ok(mcp_unauthorized(&headers));
+        };
+        principal
     };
     if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
         return Ok(mcp_json_error(
