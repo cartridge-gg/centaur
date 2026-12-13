@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 mod migrations;
 
-pub use migrations::{TextSearchBackend, migrate, migration_list};
+pub use migrations::{TextSearchBackend, migrate, migration_list, verify as verify_migrations};
 
 pub const SESSION_EVENTS_CHANNEL: &str = "centaur_session_events";
 const DEFAULT_MAX_CONNECTIONS: u32 = 500;
@@ -119,6 +119,16 @@ impl PgSessionStore {
     ) -> Result<(), SessionStoreError> {
         let mut conn = self.pool.acquire().await?;
         migrate(&mut conn, text_search).await
+    }
+
+    /// Check that the database is fully migrated for `text_search` without
+    /// changing it; see [`verify_migrations`].
+    pub async fn verify_migrations(
+        &self,
+        text_search: TextSearchBackend,
+    ) -> Result<(), SessionStoreError> {
+        let mut conn = self.pool.acquire().await?;
+        verify_migrations(&mut conn, text_search).await
     }
 
     /// Slack Connect workspaces admitted for Slack ingress; empty when unset.
@@ -2373,6 +2383,10 @@ pub struct SessionEventNotification {
 
 #[derive(Debug, Error)]
 pub enum SessionStoreError {
+    /// The database is behind this build's migrations, and this start was
+    /// told not to migrate it.
+    #[error("session database schema is not current: {0}")]
+    SchemaNotCurrent(String),
     #[error("session not found for thread_key {thread_key}")]
     NotFound { thread_key: String },
     #[error(

@@ -120,6 +120,19 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    /// Whether this start migrates its schemas or only checks them.
+    pub(crate) fn schema_startup(&self) -> Result<centaur_api_server::SchemaStartup, ServerError> {
+        match (self.server.migrate_on_start, self.server.run_migrations) {
+            (true, session) => Ok(centaur_api_server::SchemaStartup::Migrate { session }),
+            (false, false) => Ok(centaur_api_server::SchemaStartup::VerifyOnly),
+            (false, true) => Err(ServerError::UnsupportedConfig(
+                "RUN_MIGRATIONS=true contradicts API_RS_MIGRATE_ON_START=false; \
+                 migrate with `centaur-api-server migrate` and unset RUN_MIGRATIONS"
+                    .to_owned(),
+            )),
+        }
+    }
+
     pub(crate) async fn sandbox_runtime(&self) -> Result<SandboxRuntime, ServerError> {
         self.sandbox.runtime().await
     }
@@ -1080,17 +1093,36 @@ pub(crate) struct MigrateArgs {
     /// backend the database was first migrated with.
     #[arg(long, value_parser = TextSearchBackend::from_str)]
     pub(crate) text_search: TextSearchBackend,
+    /// Postgres URL of the Console database to migrate as well. Omit it to
+    /// migrate only the session database and the workflow queues. Its
+    /// password file is named by IRON_CONTROL_DATABASE_PASSWORD_FILE.
+    #[arg(long)]
+    pub(crate) console_database_url: Option<String>,
 }
 
 impl MigrateArgs {
-    /// The session database URL, with the password from the file named by
-    /// `DATABASE_PASSWORD_FILE` when one is named.
-    pub(crate) fn database_url(&self) -> Result<String, centaur_secret_env::Error> {
-        centaur_secret_env::url_with_password_file(
+    /// The session and Console URLs, each with the password from its
+    /// password file when one is named.
+    pub(crate) fn database_urls(
+        &self,
+    ) -> Result<(String, Option<String>), centaur_secret_env::Error> {
+        let session = centaur_secret_env::url_with_password_file(
             &self.database_url,
             "--database-url",
             "DATABASE_PASSWORD_FILE",
-        )
+        )?;
+        let console = self
+            .console_database_url
+            .as_deref()
+            .map(|url| {
+                centaur_secret_env::url_with_password_file(
+                    url,
+                    "--console-database-url",
+                    "IRON_CONTROL_DATABASE_PASSWORD_FILE",
+                )
+            })
+            .transpose()?;
+        Ok((session, console))
     }
 
     /// Parse `migrate` arguments when the command line starts with `migrate`.
@@ -1137,6 +1169,20 @@ pub(crate) struct ServerArgs {
     pub(crate) bind_addr: SocketAddr,
     #[arg(long, env = "RUN_MIGRATIONS", default_value_t = false)]
     pub(crate) run_migrations: bool,
+    /// Migrate on start (the default). `false` makes the server create
+    /// nothing: it checks that the session and Console schemas and the
+    /// workflow queues are current and refuses to start otherwise, so it can
+    /// run as a role without CREATE privileges against a database that
+    /// `centaur-api-server migrate` prepared. Incompatible with
+    /// `RUN_MIGRATIONS=true`.
+    #[arg(
+        long,
+        env = "API_RS_MIGRATE_ON_START",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub(crate) migrate_on_start: bool,
     /// Keyword search backend that migrations install: `paradedb` (requires
     /// the pg_search extension) or `postgres` (built-in full-text search). A
     /// database keeps the backend it was first migrated with.
@@ -3523,6 +3569,7 @@ mod tests {
         .expect("migrate flags parse");
         assert_eq!(args.database_url, "postgres://flag.example/centaur");
         assert_eq!(args.text_search, TextSearchBackend::Paradedb);
+        assert_eq!(args.console_database_url, None);
 
         for missing in [
             vec!["migrate", "--text-search", "postgres"],
@@ -3639,7 +3686,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_adds_the_password_file_to_its_flag_url() {
+    fn migrate_adds_the_password_files_to_its_flag_urls() {
         let _lock = ENV_LOCK.lock().expect("env lock poisoned");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("password");
@@ -3650,41 +3697,59 @@ mod tests {
                 .to_owned()
                 .into_boxed_str(),
         );
-        let parse = |session: &str| {
+        let parse = |session: &str, console: &str| {
             MigrateArgs::try_parse_from([
                 "migrate",
                 "--database-url",
                 session,
                 "--text-search",
                 "postgres",
+                "--console-database-url",
+                console,
             ])
             .expect("migrate flags parse")
         };
-        let args = parse("postgres://migrator@db.example/centaur");
+        let args = parse(
+            "postgres://migrator@db.example/centaur",
+            "postgres://migrator@db.example",
+        );
 
-        // Without a password file the flag passes through untouched.
+        // Without password files the flags pass through untouched.
         {
             let _env = EnvGuard::set(&[]);
             // SAFETY: ENV_LOCK is held.
             unsafe {
                 env::remove_var("DATABASE_PASSWORD_FILE");
+                env::remove_var("IRON_CONTROL_DATABASE_PASSWORD_FILE");
             }
             assert_eq!(
-                args.database_url().expect("url"),
-                "postgres://migrator@db.example/centaur"
+                args.database_urls().expect("urls"),
+                (
+                    "postgres://migrator@db.example/centaur".to_owned(),
+                    Some("postgres://migrator@db.example".to_owned())
+                )
             );
         }
 
-        let _env = EnvGuard::set(&[("DATABASE_PASSWORD_FILE", path)]);
+        let _env = EnvGuard::set(&[
+            ("DATABASE_PASSWORD_FILE", path),
+            ("IRON_CONTROL_DATABASE_PASSWORD_FILE", path),
+        ]);
         assert_eq!(
-            args.database_url().expect("url"),
-            "postgres://migrator:fake-pw@db.example/centaur"
+            args.database_urls().expect("urls"),
+            (
+                "postgres://migrator:fake-pw@db.example/centaur".to_owned(),
+                Some("postgres://migrator:fake-pw@db.example".to_owned())
+            )
         );
 
         // A password in the flag and a password file is a contradiction.
-        let error = parse("postgres://migrator:fake-other@db.example/centaur")
-            .database_url()
-            .expect_err("a password in the URL and a password file");
+        let error = parse(
+            "postgres://migrator:fake-other@db.example/centaur",
+            "postgres://migrator@db.example",
+        )
+        .database_urls()
+        .expect_err("a password in the URL and a password file");
         assert_eq!(
             error,
             centaur_secret_env::Error::PasswordInUrl {
@@ -3719,6 +3784,37 @@ mod tests {
                 what: "unsupported transform".to_owned(),
             })
         ));
+    }
+
+    #[test]
+    fn schema_startup_migrates_by_default_and_verifies_when_told_not_to() {
+        use centaur_api_server::SchemaStartup;
+        let _lock = ENV_LOCK.lock().expect("env lock poisoned");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap().schema_startup()
+        };
+        assert_eq!(
+            parse(&[]).unwrap(),
+            SchemaStartup::Migrate { session: false }
+        );
+        assert_eq!(
+            parse(&["--run-migrations"]).unwrap(),
+            SchemaStartup::Migrate { session: true }
+        );
+        assert_eq!(
+            parse(&["--migrate-on-start", "false"]).unwrap(),
+            SchemaStartup::VerifyOnly
+        );
+        assert!(parse(&["--migrate-on-start", "false", "--run-migrations"]).is_err());
+
+        let _env = EnvGuard::set(&[("API_RS_MIGRATE_ON_START", "false")]);
+        assert_eq!(parse(&[]).unwrap(), SchemaStartup::VerifyOnly);
     }
 
     #[test]

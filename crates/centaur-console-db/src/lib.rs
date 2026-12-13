@@ -38,7 +38,7 @@ pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};
 pub use error::{Error, Result};
 pub use errors::FieldErrors;
-pub use migrations::{migrate, rails_versions};
+pub use migrations::{migrate, rails_versions, verify as verify_migrations};
 pub use oid::{decode_oid, oid};
 pub use principals::{Principal, effective_config, find_principal, find_principal_by_foreign_id};
 pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
