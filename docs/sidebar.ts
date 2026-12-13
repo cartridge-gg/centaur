@@ -19,6 +19,7 @@ export const sidebar = [
       { text: 'SSH access', link: '/operate/ssh' },
       { text: 'API Clients', link: '/operate/api-clients' },
       { text: 'Agent Sessions over MCP', link: '/operate/mcp-agent-sessions' },
+      { text: 'MCP behind Google IAP', link: '/operate/mcp-behind-iap' },
     ],
   },
   {

@@ -41,6 +41,10 @@ Connect the client to the `/mcp` URL of your deployment, then sign in with
 OAuth. The steps for each client are in
 [`plugins/centaur/README.md`](https://github.com/paradigmxyz/centaur/blob/main/plugins/centaur/README.md).
 
+A deployment can make Google Cloud IAP the only sign-in for `/mcp`. Then the
+OAuth sign-in is off, and the client must send a credential that IAP accepts.
+See [MCP behind Google IAP](/operate/mcp-behind-iap).
+
 - **Claude Code:** add the server, then open `/mcp` and authenticate `centaur`.
   The tools show as `mcp__centaur__session_send` and so on.
 - **Codex:** run `codex mcp add centaur --url <CENTAUR_MCP_URL>`, then run
