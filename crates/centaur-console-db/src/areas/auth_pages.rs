@@ -258,6 +258,56 @@ pub async fn link_or_provision_user(
         .expect("the provisioned user exists"))
 }
 
+/// What Console has on record for an identity, before a sign-in links it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityLinkState {
+    /// `(provider, subject)` is linked to a user.
+    Linked,
+    /// The subject is new, and the user with this email is linked to another
+    /// subject of the same provider. The address belongs to a different
+    /// account than the one Console knows, so a sign-in must not link it.
+    Conflict,
+    /// The subject is new and nothing conflicts. `user_exists` says whether a
+    /// user with this email is there to link, or one must be created.
+    Unlinked { user_exists: bool },
+}
+
+/// How `subject` of `provider`, signing in as `email`, relates to the users on
+/// record. [`link_or_provision_user`] links a verified email to an existing
+/// user whatever other identities that user has; a caller that must refuse an
+/// address that moved to another account of the same provider asks this first.
+pub async fn identity_link_state(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    email: &str,
+) -> Result<IdentityLinkState> {
+    let linked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_identities WHERE provider = $1 AND subject = $2)",
+    )
+    .bind(provider)
+    .bind(subject)
+    .fetch_one(pool)
+    .await?;
+    if linked {
+        return Ok(IdentityLinkState::Linked);
+    }
+    let other_subject: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM user_identities \
+                        WHERE user_id = users.id AND provider = $1) \
+         FROM users WHERE email = $2",
+    )
+    .bind(provider)
+    .bind(email.trim().to_lowercase())
+    .fetch_optional(pool)
+    .await?;
+    Ok(match other_subject {
+        Some(true) => IdentityLinkState::Conflict,
+        Some(false) => IdentityLinkState::Unlinked { user_exists: true },
+        None => IdentityLinkState::Unlinked { user_exists: false },
+    })
+}
+
 const MCP_CLIENT_SELECT: &str = "SELECT id, COALESCE(name, '') AS name, redirect_uris, \
      grant_types, response_types, scopes FROM mcp_oauth_clients";
 
