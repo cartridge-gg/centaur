@@ -93,7 +93,10 @@ lets through gets the credentials of those roles.
    only to the people who can use the MCP server.
 3. Get the audience of that backend service:
    `/projects/<project number>/global/backendServices/<backend service id>`.
-4. Make sure that api-rs can connect to `https://www.gstatic.com`.
+4. Make sure that api-rs can connect to `https://www.gstatic.com`. At startup,
+   api-rs fetches the keys and writes 1 log line: `loaded the IAP signing keys`,
+   or `could not load the IAP signing keys at startup`. Until a fetch works,
+   `/mcp` answers 503.
 5. Set the Helm values:
 
 ```yaml

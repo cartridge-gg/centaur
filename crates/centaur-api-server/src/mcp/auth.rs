@@ -222,6 +222,19 @@ impl McpIapAuth {
         }
     }
 
+    /// Fetches Google's IAP keys now and logs the result. Without the keys
+    /// every `/mcp` request gets 503, so a deployment that cannot reach the key
+    /// server shows it in the startup log and not at the first call.
+    pub async fn load_keys(&self) {
+        match self.verifier.load_keys().await {
+            Ok(keys) => tracing::info!(keys, "loaded the IAP signing keys"),
+            Err(_) => tracing::warn!(
+                "could not load the IAP signing keys at startup; \
+                 /mcp answers 503 until a fetch works"
+            ),
+        }
+    }
+
     /// The principal of the person IAP signed in, or the response that refuses
     /// the request. Every refusal is logged, never with any part of the header.
     #[allow(clippy::result_large_err)] // The error is the HTTP response that refuses the request.

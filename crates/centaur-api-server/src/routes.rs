@@ -126,8 +126,8 @@ impl AppState {
 
     /// Makes `/mcp` admit a caller by Google IAP's signed header only. See
     /// [`McpIapAuth`].
-    pub fn with_mcp_iap(mut self, auth: McpIapAuth) -> Self {
-        self.mcp_iap = Some(Arc::new(auth));
+    pub fn with_mcp_iap(mut self, auth: impl Into<Arc<McpIapAuth>>) -> Self {
+        self.mcp_iap = Some(auth.into());
         self
     }
 
