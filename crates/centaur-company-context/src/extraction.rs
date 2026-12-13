@@ -125,6 +125,20 @@ pub async fn extract_pandoc_text(
     .await
 }
 
+/// The part of this process's environment a converter is started with: where
+/// to find programs and temporary files, and the locale. A converter parses
+/// documents nobody here wrote, so it gets none of the service's secrets,
+/// whether they arrived as plain variables or from mounted files.
+fn converter_env(
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = (OsString, OsString)> {
+    vars.filter(|(name, _)| {
+        name.to_str().is_some_and(|name| {
+            matches!(name, "PATH" | "HOME" | "TMPDIR" | "LANG") || name.starts_with("LC_")
+        })
+    })
+}
+
 /// Runs a converter from a temporary input file to a temporary output file.
 /// Both files are removed when the conversion finishes or fails.
 async fn convert(
@@ -146,6 +160,8 @@ async fn convert(
 
     let mut command = Command::new(program);
     command
+        .env_clear()
+        .envs(converter_env(std::env::vars_os()))
         .args(args(input.path(), output.path()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -300,6 +316,55 @@ mod tests {
         assert!(is_rejected(
             &extract_plain_text(b"a\0b".to_vec(), 100, "file").unwrap_err()
         ));
+    }
+
+    #[test]
+    fn a_converter_is_given_only_paths_and_locale() {
+        let vars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/app"),
+            ("TMPDIR", "/tmp"),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+            ("OPENAI_API_KEY", "fake-key"),
+            ("DATABASE_URL", "postgres://app:fake-pw@db.example/app"),
+            ("PGPASSWORD", "fake-pw"),
+            ("PATH_SECRET", "fake-path-secret"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let kept: Vec<String> = converter_env(vars.into_iter())
+            .map(|(name, _)| name.into_string().unwrap())
+            .collect();
+        assert_eq!(kept, ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_converter_does_not_inherit_the_environment() {
+        // cargo sets CARGO_MANIFEST_DIR for the test process; a converter
+        // must not see it, nor anything else outside the short list.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let seen = convert(
+            "sh",
+            "environment",
+            b"",
+            Duration::from_secs(30),
+            1_000_000,
+            |_, output| vec!["-c".into(), r#"env > "$0""#.into(), output.into()],
+        )
+        .await
+        .unwrap();
+        assert!(seen.contains("PATH="), "{seen}");
+        for line in seen.lines() {
+            let name = line.split('=').next().unwrap();
+            assert!(
+                matches!(
+                    name,
+                    "PATH" | "HOME" | "TMPDIR" | "LANG" | "PWD" | "SHLVL" | "_" | "OLDPWD"
+                ) || name.starts_with("LC_"),
+                "a converter was started with {name}"
+            );
+        }
     }
 
     #[tokio::test]

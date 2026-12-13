@@ -64,8 +64,33 @@ struct ServeArgs {
     gemini_base_url: Option<String>,
 }
 
+/// What this service and its `migrate` read from mounted files: `X_FILE`
+/// beside each secret and a password file beside each database URL. A
+/// password file applies to the URL in the environment, not to one given as
+/// a flag.
+const FILE_SECRETS: centaur_secret_env::Spec<'static> = centaur_secret_env::Spec {
+    secrets: &[
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV,
+        "PGPASSWORD",
+    ],
+    database_urls: &[
+        centaur_secret_env::DatabaseUrl::new("DATABASE_URL", "DATABASE_PASSWORD_FILE"),
+        centaur_secret_env::DatabaseUrl::new("BRAIN_DATABASE_URL", "BRAIN_DATABASE_PASSWORD_FILE"),
+    ],
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // SAFETY: the first statement of the process; no thread or runtime exists.
+    unsafe { centaur_secret_env::install(&FILE_SECRETS) }?;
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let telemetry = init_telemetry(TelemetryConfig::from_env_with_service_name("centaur-brain"))?;
     let args = match Cli::parse().command {
         CliCommand::Serve(args) => args,

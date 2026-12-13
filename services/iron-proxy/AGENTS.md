@@ -17,6 +17,10 @@ the credential and request rules granted by the control plane.
 - Managed mode takes its configuration from the control plane and must not mix
   in the baked local config. Unmanaged mode may seed the default config once
   without overwriting a mounted or generated file.
+- Secrets may arrive as mounted files: the entrypoint turns `X_FILE` into `X`
+  for the variables it lists and those named in `CENTAUR_SECRET_FILE_VARS`,
+  with the rules of `crates/centaur-secret-env`, and fails closed on a
+  conflict or an unreadable or empty file.
 - Never bake credentials, provider tokens, private certificates, or deployment
   endpoints into the image or YAML.
 - Header allowlisting and transforms are security policy. Add the narrowest

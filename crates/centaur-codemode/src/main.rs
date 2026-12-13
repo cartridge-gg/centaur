@@ -189,7 +189,18 @@ enum Command {
     },
 }
 
+/// What Code Mode reads from mounted files: `X_FILE` beside each. Only
+/// `serve-executor` reads the turn-token public key; the other commands have
+/// nothing to resolve unless a deployment names more variables in
+/// `CENTAUR_SECRET_FILE_VARS`.
+const FILE_SECRETS: centaur_secret_env::Spec<'static> = centaur_secret_env::Spec {
+    secrets: &[centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV],
+    database_urls: &[],
+};
+
 fn main() -> Result<()> {
+    // SAFETY: the first statement of the process; no thread or runtime exists.
+    unsafe { centaur_secret_env::install(&FILE_SECRETS) }?;
     let cli = Cli::parse();
     // `serve` logs requests for operators. The other commands run as agent
     // tool calls, whose stderr lands in the agent's context: only problems.

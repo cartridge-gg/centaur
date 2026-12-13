@@ -17,8 +17,14 @@ use tracing::{info, warn};
 
 use args::{Args, InstallAgentSandboxCrdsArgs, MigrateArgs};
 
+fn main() -> Result<(), ServerError> {
+    // SAFETY: the first statement of the process; no thread or runtime exists.
+    unsafe { centaur_secret_env::install(&args::file_secrets()) }?;
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), ServerError> {
+async fn async_main() -> Result<(), ServerError> {
     init_crypto_provider();
     let telemetry = init_telemetry(TelemetryConfig::from_env())?;
 
@@ -96,7 +102,7 @@ async fn main() -> Result<(), ServerError> {
 }
 
 async fn migrate(args: MigrateArgs) -> Result<(), ServerError> {
-    let store = PgSessionStore::connect(&args.database_url).await?;
+    let store = PgSessionStore::connect(&args.database_url()?).await?;
     store.run_migrations(args.text_search).await?;
     info!(text_search = %args.text_search, "database migrations applied");
     Ok(())
@@ -430,6 +436,8 @@ pub(crate) enum ServerError {
     ActivitySummary(#[from] activity_summary::ActivitySummaryError),
     #[error(transparent)]
     ApiAuth(#[from] centaur_api_server::ApiAuthConfigError),
+    #[error(transparent)]
+    SecretEnv(#[from] centaur_secret_env::Error),
     #[error("tool source error: {0}")]
     ToolSource(String),
     #[error("iron-proxy requires both firewall CA cert and key Secret names")]

@@ -14,6 +14,55 @@ log_json() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3"
 }
 
+# ── Secrets from mounted files ────────────────────────────────────────────
+# iron-proxy reads its secrets from the environment. A deployment may instead
+# set X_FILE to the path of a file holding the value of X, for the variables
+# below and any named in CENTAUR_SECRET_FILE_VARS (commas or white space). The
+# rules match crates/centaur-secret-env: the file's content, without trailing
+# line breaks, is the value; X and X_FILE both set, or a missing, unreadable or
+# empty file, stops the proxy; an error names the variable, never the value.
+IRON_FILE_SECRETS="IRON_TENANCY_CONTROL_PLANE_TOKEN IRON_TENANT_PUBLIC_KEYS IRON_MANAGEMENT_API_KEY IRON_PROXY_TOKEN OP_CONNECT_TOKEN OP_SERVICE_ACCOUNT_TOKEN"
+
+load_secret_files() {
+    for name in $IRON_FILE_SECRETS $(printf '%s' "${CENTAUR_SECRET_FILE_VARS:-}" | tr ',' ' '); do
+        case "$name" in
+            ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*)
+                log_json "error" "secret_file_invalid_name" "CENTAUR_SECRET_FILE_VARS lists an invalid variable name"
+                exit 1
+                ;;
+        esac
+        eval "file_set=\${${name}_FILE+x}"
+        [ -n "$file_set" ] || continue
+        eval "path=\${${name}_FILE}"
+        eval "plain=\${${name}:-}"
+        if [ -n "$plain" ]; then
+            log_json "error" "secret_file_conflict" "$name and ${name}_FILE are both set; set only one of them"
+            exit 1
+        fi
+        if [ -z "$path" ]; then
+            log_json "error" "secret_file_empty_path" "${name}_FILE is set but empty; it must name a file"
+            exit 1
+        fi
+        if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+            log_json "error" "secret_file_unreadable" "${name}_FILE names a file that cannot be read: $path"
+            exit 1
+        fi
+        # Command substitution drops every trailing newline; drop a trailing
+        # carriage return as well.
+        value="$(cat "$path")"
+        value="${value%"$(printf '\r')"}"
+        if [ -z "$value" ]; then
+            log_json "error" "secret_file_empty" "${name}_FILE names an empty file: $path"
+            exit 1
+        fi
+        export "$name=$value"
+        unset "${name}_FILE"
+    done
+    unset value plain path file_set
+}
+
+load_secret_files
+
 mkdir -p "$CONFIG_DIR" "$CERT_SHARE"
 
 # ── Load required CA from the pre-created Kubernetes Secret volume ─────────

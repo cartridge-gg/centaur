@@ -67,6 +67,19 @@ delegated-admin rule on every request.
 in-flight requests, and sync cache hit/miss results. Requests to `/metrics` are
 excluded from the HTTP request metrics.
 
+## Secrets from files
+
+Secrets can come from mounted files instead of the environment. For the two
+encryption variables, `CENTAUR_JWT_SIGNING_SECRET`,
+`CENTAUR_CODEMODE_SYNC_TOKEN`, `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` and
+`PGPASSWORD`, set `<NAME>_FILE` to the path of a file holding the value. Leave
+the password out of `IRON_CONTROL_DATABASE_URL` and name its file in
+`IRON_CONTROL_DATABASE_PASSWORD_FILE`. Setting a value and its file together,
+a missing or empty file, or a password file beside a URL that already has a
+password stops the service at start. `CENTAUR_SECRET_FILE_VARS` names further
+variables that accept `<NAME>_FILE`. The rules live in
+`crates/centaur-secret-env`.
+
 ## Tests
 
 Integration tests run the HTTP handlers against Postgres with Console's schema.

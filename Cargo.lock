@@ -551,6 +551,7 @@ dependencies = [
  "centaur-sandbox-agent-k8s",
  "centaur-sandbox-core",
  "centaur-sandbox-manager",
+ "centaur-secret-env",
  "centaur-session-core",
  "centaur-session-runtime",
  "centaur-session-sqlx",
@@ -602,6 +603,7 @@ dependencies = [
  "base64 0.23.1",
  "centaur-activity-summary",
  "centaur-codemode-protocol",
+ "centaur-secret-env",
  "centaur-telemetry",
  "clap",
  "futures-util",
@@ -633,6 +635,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "centaur-codemode-protocol",
+ "centaur-secret-env",
  "clap",
  "eyre",
  "flate2",
@@ -677,6 +680,7 @@ dependencies = [
  "active-record-encryption",
  "anyhow",
  "axum",
+ "centaur-secret-env",
  "chrono",
  "clap",
  "futures-util",
@@ -827,6 +831,7 @@ dependencies = [
  "axum",
  "centaur-codemode-protocol",
  "centaur-console-db",
+ "centaur-secret-env",
  "chrono",
  "crc32fast",
  "hex",
@@ -893,6 +898,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "centaur-secret-env"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -996,6 +1010,7 @@ dependencies = [
  "active-record-encryption",
  "axum",
  "base64 0.23.1",
+ "centaur-secret-env",
  "chrono",
  "clap",
  "futures-util",

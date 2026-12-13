@@ -52,6 +52,17 @@ lifecycle, harness formatting, and durable execution state belong in `api-rs`.
   proactive handoffs already past the classifier (including retries); only a
   mention clears it.
 
+## Secrets from mounted files
+
+`src/load-secret-env.ts` must stay the first import of `src/server.ts`. It
+lets a secret arrive as `<NAME>_FILE`, the path of a file holding the value,
+and a database password as `SLACKBOTV2_DATABASE_PASSWORD_FILE` beside a
+`SLACKBOTV2_DATABASE_URL` that carries none. `src/secret-env.ts` lists the
+variables and holds the rules, which match `crates/centaur-secret-env`: a
+value and its file together, a missing or empty file, or a password in the
+URL beside a password file stop the bot at start, and no error prints content.
+A new secret variable is added to that list in the same change.
+
 ## Validation
 
 From the repository root:
