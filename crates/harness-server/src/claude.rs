@@ -377,13 +377,11 @@ fn flush_messages(
     }
 }
 
-/// Sandbox env that turns on session persistence: set it when sessions have a
-/// persistent state volume (the Claude config dir lives on it).
+/// Sandbox env that turns on session persistence: the control plane sets it
+/// when sessions have a persistent state volume (the Claude config lives on it).
 pub(crate) const CLAUDE_SESSION_PERSIST_ENV: &str = "CENTAUR_CLAUDE_SESSION_PERSIST";
 /// Where the current session id is kept, relative to the Claude config dir.
 pub(crate) const PERSISTED_SESSION_FILE: &str = "centaur-session-id";
-/// Claude Code cuts a longer project directory name and adds a hash.
-const MAX_PROJECT_DIR_LEN: usize = 200;
 
 /// `$CLAUDE_CONFIG_DIR`, or `~/.claude`.
 pub(crate) fn claude_config_dir() -> PathBuf {
@@ -395,44 +393,6 @@ pub(crate) fn claude_config_dir() -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join(".claude")
         })
-}
-
-/// The directory under `projects/` where Claude Code keeps the transcripts of
-/// a cwd: every character that is not an ASCII letter or digit becomes `-`
-/// (one per UTF-16 code unit). A name longer than 200 characters is cut to
-/// 200 characters, and `-` plus a base-36 hash of the cwd is added.
-fn encode_project_dir(cwd: &str) -> String {
-    let encoded: String = cwd
-        .chars()
-        .flat_map(|c| {
-            let (ch, count) = if c.is_ascii_alphanumeric() {
-                (c, 1)
-            } else {
-                ('-', c.len_utf16())
-            };
-            std::iter::repeat_n(ch, count)
-        })
-        .collect();
-    if encoded.len() <= MAX_PROJECT_DIR_LEN {
-        return encoded;
-    }
-    // Java's `String.hashCode` over UTF-16 code units, as i32.
-    let hash = cwd.encode_utf16().fold(0i32, |h, unit| {
-        h.wrapping_mul(31).wrapping_add(i32::from(unit))
-    });
-    // `encoded` is ASCII, so byte and character positions are the same.
-    format!(
-        "{}-{}",
-        &encoded[..MAX_PROJECT_DIR_LEN],
-        base36(u64::from(hash.unsigned_abs()))
-    )
-}
-
-fn base36(n: u64) -> String {
-    let digits: Vec<char> = std::iter::successors(Some(n), |&n| (n >= 36).then_some(n / 36))
-        .map(|n| char::from_digit((n % 36) as u32, 36).expect("n % 36 is a base-36 digit"))
-        .collect();
-    digits.into_iter().rev().collect()
 }
 
 #[derive(Debug, Default)]
@@ -472,7 +432,9 @@ impl HarnessServer for ClaudeCodeHarness {
     fn session_resumable(&self, session_id: &str, cwd: &Path) -> bool {
         claude_config_dir()
             .join("projects")
-            .join(encode_project_dir(&cwd.to_string_lossy()))
+            .join(session_transfer::claude::encode_project_dir(
+                &cwd.to_string_lossy(),
+            ))
             .join(format!("{session_id}.jsonl"))
             .is_file()
     }
@@ -697,38 +659,6 @@ mod tests {
     use super::{
         ClaudeCodeHarness, ClaudeEventNormalizer, otel_env_file_contents, write_private_atomically,
     };
-
-    #[test]
-    fn project_dir_encoding_matches_claude_code() {
-        use super::{base36, encode_project_dir};
-        assert_eq!(
-            encode_project_dir("/home/agent/state/workspace/a.b"),
-            "-home-agent-state-workspace-a-b"
-        );
-        assert_eq!(encode_project_dir("/tmp/\u{fc}\u{1f600}"), "-tmp----");
-        // Long cwds are cut to 200 characters and get a hash suffix.
-        let path = |len: usize| {
-            let base = "/home/agent/state/workspace/";
-            format!("{base}{}", "x".repeat(len - base.len()))
-        };
-        for (len, suffix) in [
-            (200, None),
-            (201, Some("v57fd7")),
-            (202, Some("sy6jdv")),
-            (304, Some("3pontp")),
-        ] {
-            let cwd = path(len);
-            let full = cwd.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-            let expected = match suffix {
-                None => full,
-                Some(hash) => format!("{}-{hash}", &full[..200]),
-            };
-            assert_eq!(encode_project_dir(&cwd), expected, "cwd length {len}");
-        }
-        assert_eq!(base36(0), "0");
-        assert_eq!(base36(36), "10");
-        assert_eq!(base36(215_271_542), "3k60l2");
-    }
 
     fn normalize(normalizer: &mut ClaudeEventNormalizer, event: Value) -> Vec<NormalizedEvent> {
         normalizer.normalize(serde_json::from_value(event).unwrap())

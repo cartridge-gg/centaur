@@ -69,6 +69,9 @@ pub(crate) enum Capability {
     SandboxOauthApps,
     // A sandbox credential that may act as the linked active Console admin.
     ConsoleDelegate,
+    /// Required by routes every authenticated caller may read (provider
+    /// health). Every credential satisfies it; no token grants it.
+    AnyCaller,
     /// Required by `POST /api/workflows/runs`. `workflows_write` and every
     /// sandbox principal satisfy it; no token grants it. The handler admits a
     /// principal without `workflows_write` only for a workflow that declares
@@ -131,6 +134,7 @@ impl Capability {
             Self::SandboxTasks => "sandbox.tasks",
             Self::SandboxOauthApps => "sandbox.oauth_apps",
             Self::ConsoleDelegate => "console.delegate",
+            Self::AnyCaller => "any_caller",
             Self::WorkflowRunStart => "workflow_run_start",
             Self::WorkflowRunRead => "workflow_run_read",
         }
@@ -219,6 +223,7 @@ impl Capability {
             | Self::SlackExternalTeamsRead
             | Self::SlackExternalTeamsWrite
             | Self::SlackBotsRead
+            | Self::AnyCaller
             | Self::WorkflowRunStart
             | Self::WorkflowRunRead => Surface::ApiRs,
         }
@@ -319,10 +324,11 @@ impl AuthenticatedCaller {
     }
 
     pub(crate) fn has_capability(&self, capability: Capability) -> bool {
-        (matches!(
-            capability,
-            Capability::WorkflowRunStart | Capability::WorkflowRunRead
-        ) && self.class() == CallerClass::Principal)
+        capability == Capability::AnyCaller
+            || (matches!(
+                capability,
+                Capability::WorkflowRunStart | Capability::WorkflowRunRead
+            ) && self.class() == CallerClass::Principal)
             || self
                 .capabilities
                 .iter()

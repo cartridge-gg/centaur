@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
                 on_harness_conflict: None,
                 principal: None,
                 as_of: None,
+                harness_explicit: false,
             },
         )
         .await
