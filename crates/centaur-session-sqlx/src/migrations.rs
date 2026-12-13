@@ -138,15 +138,18 @@ pub async fn migrate(
     backend: TextSearchBackend,
 ) -> Result<(), SessionStoreError> {
     ensure_text_search_backend(conn, backend).await?;
-    Migrator::new(MigrationList(migration_list(backend)))
-        .await?
-        .run(conn)
-        .await?;
+    let bundle = crate::extension_migrations::Bundle::from_env()?;
+    crate::extension_migrations::run(
+        conn,
+        Migrator::new(MigrationList(migration_list(backend))).await?,
+        bundle.as_ref(),
+    )
+    .await?;
     Ok(())
 }
 
-/// Check, without changing anything, that every migration for `backend` is
-/// already applied.
+/// Check, without changing anything, that every migration for `backend` and
+/// every configured extension migration is already applied.
 ///
 /// For a service that starts against a database migrated by a separate step
 /// and connects as a role that may not create objects. Fails with
@@ -196,7 +199,8 @@ pub async fn verify(
             missing.len()
         )));
     }
-    Ok(())
+    let bundle = crate::extension_migrations::Bundle::from_env()?;
+    crate::extension_migrations::verify(conn, bundle.as_ref()).await
 }
 
 async fn ensure_text_search_backend(
