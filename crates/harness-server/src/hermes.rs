@@ -18,13 +18,13 @@
 //! - `message.complete`                    → AssistantMessage(final) + Result
 //!
 //! A `message.delta` can be the reply or a note that the model writes next to
-//! a tool call. [`ReplyText`] holds the deltas until a later frame shows which
+//! a tool call. `ReplyText` holds the deltas until a later frame shows which
 //! one they are, so that notes become commentary and not part of the reply.
 //!
 //! Tools that wait for a person (`clarify`, `sudo`, `secret` and the desktop
 //! read tools) get an answer at once: nobody can answer them in a Centaur
 //! session, and each would hold the turn until its own timeout (an hour for
-//! `clarify`). See [`blocking_request_reply`].
+//! `clarify`). See `blocking_request_reply`.
 //!
 //! Because the gateway (not this process) owns the agent loop, Hermes's
 //! session history, prompt cache, learning loop, and cron jobs all survive
