@@ -58,7 +58,8 @@ pub const SLACK_CONVERSATION_TYPES: [&str; 3] = ["public_channel", "private_chan
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "centaur-company-context",
-    about = "Ingest company context from Google Drive, Google Calendar, Granola, and Slack"
+    about = "Ingest company context from Google Drive, Google Calendar, Granola, and Slack",
+    after_help = "Run `centaur-company-context migrate --help` to apply database migrations without starting the service."
 )]
 pub struct Config {
     #[arg(long, env = "DATABASE_URL", value_parser = nonempty)]
@@ -74,6 +75,19 @@ pub struct Config {
         value_parser = crate::database::TextSearchBackend::from_str
     )]
     pub text_search: crate::database::TextSearchBackend,
+    /// Migrate on start (the default). `false` makes the service create
+    /// nothing: it checks that every migration is applied and its queues
+    /// exist and refuses to start otherwise, so it can run as a role without
+    /// CREATE privileges against a database that `centaur-company-context
+    /// migrate` prepared.
+    #[arg(
+        long,
+        env = "COMPANY_CONTEXT_MIGRATE_ON_START",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub migrate_on_start: bool,
     #[arg(long, env = "IRON_CONTROL_DATABASE_URL", value_parser = nonempty)]
     pub console_database_url: String,
     #[arg(long, env = "IRON_CONTROL_DATABASE_NAME", value_parser = nonempty)]
@@ -468,6 +482,52 @@ impl Config {
     pub fn from_args() -> Self {
         Self::parse()
     }
+
+    /// Whether this start migrates the schema or only checks it.
+    pub fn schema_startup(&self) -> crate::database::SchemaStartup {
+        if self.migrate_on_start {
+            crate::database::SchemaStartup::Migrate
+        } else {
+            crate::database::SchemaStartup::VerifyOnly
+        }
+    }
+}
+
+// `centaur-company-context migrate` is parsed before, and independently of,
+// the service arguments, so it needs none of the service's configuration or
+// credentials: only the database and its text-search backend, read from the
+// same variables the service reads.
+#[derive(Clone, Debug, Parser)]
+#[command(
+    bin_name = "centaur-company-context migrate",
+    about = "Apply database migrations, create the Absurd queues, and exit without starting the service"
+)]
+pub struct MigrateArgs {
+    /// Postgres URL of the database to migrate, as a role that may create
+    /// objects. Leave the password out and supply it through PGPASSWORD or a
+    /// passfile (~/.pgpass) to keep it out of the URL.
+    #[arg(long, env = "DATABASE_URL", value_parser = nonempty)]
+    pub database_url: String,
+    /// Keyword search backend to install: `paradedb` (requires the pg_search
+    /// extension) or `postgres` (built-in full-text search). It must match the
+    /// backend the database was first migrated with.
+    #[arg(
+        long,
+        env = "DATABASE_TEXT_SEARCH",
+        default_value = "paradedb",
+        value_parser = crate::database::TextSearchBackend::from_str
+    )]
+    pub text_search: crate::database::TextSearchBackend,
+}
+
+impl MigrateArgs {
+    /// Parse `migrate` arguments when the command line starts with `migrate`.
+    pub fn from_command_line() -> Option<Self> {
+        if std::env::args_os().nth(1)? != "migrate" {
+            return None;
+        }
+        Some(Self::parse_from(std::env::args_os().skip(1)))
+    }
 }
 
 fn nonempty(value: &str) -> Result<String, String> {
@@ -613,6 +673,57 @@ mod tests {
                 && config.calendar_enabled
                 && config.granola_enabled
                 && config.slack_enabled
+        );
+    }
+
+    #[test]
+    fn migrates_on_start_unless_told_to_only_verify() {
+        use crate::database::SchemaStartup;
+        let parse = |extra: &[&str]| {
+            let mut args = required_args();
+            args.extend_from_slice(extra);
+            Config::try_parse_from(args).unwrap().schema_startup()
+        };
+        assert_eq!(parse(&[]), SchemaStartup::Migrate);
+        assert_eq!(
+            parse(&["--migrate-on-start", "true"]),
+            SchemaStartup::Migrate
+        );
+        for off in ["false", "0", "no"] {
+            assert_eq!(
+                parse(&["--migrate-on-start", off]),
+                SchemaStartup::VerifyOnly
+            );
+        }
+        let mut args = required_args();
+        args.extend(["--migrate-on-start", "maybe"]);
+        assert!(Config::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn migrate_needs_only_the_database() {
+        let args = MigrateArgs::try_parse_from([
+            "migrate",
+            "--database-url",
+            "postgresql://migrator@context/db",
+            "--text-search",
+            "postgres",
+        ])
+        .unwrap();
+        assert_eq!(args.database_url, "postgresql://migrator@context/db");
+        assert_eq!(
+            args.text_search,
+            crate::database::TextSearchBackend::Postgres
+        );
+        assert!(
+            MigrateArgs::try_parse_from([
+                "migrate",
+                "--database-url",
+                "postgresql://migrator@context/db",
+                "--text-search",
+                "elastic",
+            ])
+            .is_err()
         );
     }
 

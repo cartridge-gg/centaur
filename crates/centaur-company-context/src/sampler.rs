@@ -64,7 +64,7 @@ pub async fn run(pool: PgPool, credentials: Arc<ConsoleCredentials>) {
     }
 }
 
-async fn queue_samples(pool: &PgPool) -> Result<Vec<Sample>> {
+pub(crate) async fn queue_samples(pool: &PgPool) -> Result<Vec<Sample>> {
     let mut samples = Vec::new();
     for queue in [QUEUE_NAME, SLACK_QUEUE_NAME, SLACK_THREAD_QUEUE_NAME] {
         samples.extend(queue_samples_for(pool, queue).await?);
@@ -122,7 +122,7 @@ async fn queue_samples_for(pool: &PgPool, queue: &'static str) -> Result<Vec<Sam
     Ok(samples)
 }
 
-async fn item_samples(pool: &PgPool) -> Result<Vec<Sample>> {
+pub(crate) async fn item_samples(pool: &PgPool) -> Result<Vec<Sample>> {
     let rows = sqlx::query(
         r#"
         SELECT 'drive' AS source, 'extraction' AS stage, extraction_status AS status, count(*)::float8 AS items
