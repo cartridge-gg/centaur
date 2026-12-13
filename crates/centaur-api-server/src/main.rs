@@ -1,6 +1,8 @@
 mod activity_summary;
 mod args;
 
+use std::sync::Arc;
+
 use centaur_api_server::{
     ApiAuthConfig, AppState, McpAuthConfig, McpIapAuth, SchemaStartup, build_router_with_app_state,
     partition_slack_external_team_ids, spawn_scheduled_task_scheduler,
@@ -69,8 +71,14 @@ async fn async_main() -> Result<(), ServerError> {
                     .to_owned(),
             ));
         }
-        app_state = app_state
-            .with_mcp_iap(McpIapAuth::new(config).map_err(ServerError::UnsupportedConfig)?);
+        let iap = Arc::new(McpIapAuth::new(config).map_err(ServerError::UnsupportedConfig)?);
+        // Not a startup condition: Google's key server can be down for a
+        // moment. The log line shows a closed egress path at once.
+        tokio::spawn({
+            let iap = iap.clone();
+            async move { iap.load_keys().await }
+        });
+        app_state = app_state.with_mcp_iap(iap);
     }
     if let Some(pool) = console_write_db {
         app_state = app_state.with_console_write_db(pool);

@@ -303,22 +303,39 @@ impl IapVerifier {
         let _fetching = self.fetching.lock().await;
         // Another request may have fetched while this one waited.
         if self.cache.read().await.needs_fetch(kid, self.now()) {
-            let fetched = self.fetch().await;
-            let mut cache = self.cache.write().await;
-            let now = self.now();
-            cache.tried_at = Some(now);
-            match fetched {
-                Ok(keys) => {
-                    cache.keys = keys;
-                    cache.fetched_at = Some(now);
-                }
-                // The last good keys stay, until they are too old to trust.
-                Err(error) => {
-                    tracing::warn!(error = %error, "could not fetch the IAP signing keys");
-                }
-            }
+            self.refresh().await;
         }
         self.cache.read().await.key(kid, self.now())
+    }
+
+    /// Fetches the key set now and returns the number of keys. A deployment
+    /// whose egress to Google's key server is closed then shows it at startup,
+    /// not at the first call.
+    pub(crate) async fn load_keys(&self) -> Result<usize, IapError> {
+        let _fetching = self.fetching.lock().await;
+        self.refresh().await.ok_or(IapError::KeysUnavailable)
+    }
+
+    /// One fetch of the key set, by the holder of `fetching`. Returns the
+    /// number of keys when the fetch worked.
+    async fn refresh(&self) -> Option<usize> {
+        let fetched = self.fetch().await;
+        let mut cache = self.cache.write().await;
+        let now = self.now();
+        cache.tried_at = Some(now);
+        match fetched {
+            Ok(keys) => {
+                let count = keys.len();
+                cache.keys = keys;
+                cache.fetched_at = Some(now);
+                Some(count)
+            }
+            // The last good keys stay, until they are too old to trust.
+            Err(error) => {
+                tracing::warn!(error = %error, "could not fetch the IAP signing keys");
+                None
+            }
+        }
     }
 
     async fn fetch(&self) -> Result<HashMap<String, DecodingKey>, String> {
@@ -755,6 +772,29 @@ mod tests {
         server.down.store(false, Ordering::SeqCst);
         verifier.advance_clock(REFETCH_INTERVAL + Duration::from_secs(1));
         verifier.verify(&assertion, NOW).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keys_can_be_loaded_before_the_first_assertion() {
+        let signer = Signer::new("k1");
+        let (verifier, server) = verifier(&signer).await;
+        assert_eq!(verifier.load_keys().await, Ok(1));
+        // The first assertion uses the loaded keys.
+        verifier
+            .verify(&signer.assertion(claims()), NOW)
+            .await
+            .unwrap();
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+        let unreachable = IapVerifier::new(
+            AUDIENCE.to_owned(),
+            "http://127.0.0.1:9/unreachable".to_owned(),
+            reqwest::Client::new(),
+        );
+        assert_eq!(
+            unreachable.load_keys().await,
+            Err(IapError::KeysUnavailable)
+        );
     }
 
     #[tokio::test]
