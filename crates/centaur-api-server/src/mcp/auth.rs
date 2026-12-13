@@ -237,6 +237,7 @@ impl McpIapAuth {
 
     /// The principal of the person IAP signed in, or the response that refuses
     /// the request. Every refusal is logged, never with any part of the header.
+    #[allow(clippy::result_large_err)] // The error is the HTTP response that refuses the request.
     pub(super) async fn authenticate(
         &self,
         state: &AppState,
