@@ -654,6 +654,26 @@ grep -q "^          image: \"centaur-api-rs@$digest\"\$" "$tmp/digest.yaml" && !
 expect_render_fail "a digest that is not sha256:<64 hex>" 'is not sha256' --set apiRs.image.digest=sha256:abc
 expect_render_fail "a tag given as a digest" 'is not sha256' --set sandbox.image.digest=latest
 
+# --- /mcp behind Google IAP ---------------------------------------------------
+# Off by default: no sign-in mode is rendered, and api-rs takes the bearer.
+expect_no_env "$tmp/default.yaml" CENTAUR_MCP_AUTH "the default render"
+expect_no_env "$tmp/default.yaml" CENTAUR_MCP_IAP_AUDIENCE "the default render"
+iap_audience=/projects/123/global/backendServices/456
+render --set apiRs.mcpAuth=iap --set "apiRs.mcpIapAudience=$iap_audience" \
+  --set 'console.ssoEmailDomains={example.com}' --show-only templates/apirs.yaml >"$tmp/mcp-iap.yaml"
+expect_env "$tmp/mcp-iap.yaml" CENTAUR_MCP_AUTH iap
+expect_env "$tmp/mcp-iap.yaml" CENTAUR_MCP_IAP_AUDIENCE "$iap_audience"
+expect_env "$tmp/mcp-iap.yaml" CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS example.com
+# A half-set IAP mode fails the render: api-rs would refuse to start, or /mcp
+# would accept the bearer again without a sign.
+expect_render_fail "IAP mode without an audience" 'requires apiRs.mcpIapAudience' \
+  --set apiRs.mcpAuth=iap --set 'console.ssoEmailDomains={example.com}'
+expect_render_fail "IAP mode without email domains" 'requires console.ssoEmailDomains' \
+  --set apiRs.mcpAuth=iap --set "apiRs.mcpIapAudience=$iap_audience"
+expect_render_fail "an IAP audience without the IAP mode" 'apiRs.mcpAuth is not iap' \
+  --set "apiRs.mcpIapAudience=$iap_audience"
+expect_render_fail "an unknown /mcp sign-in mode" 'mcpAuth' --set apiRs.mcpAuth=iap-only
+
 # --- Secrets from files, digests and placement for every workload -----------
 # linearbot, githubbot, discordbot and teamsbot read no *_FILE variable, so
 # files mode refuses them (below); every other workload is on.

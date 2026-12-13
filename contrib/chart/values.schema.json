@@ -510,6 +510,8 @@
       "properties": {
         "syncInfraSecrets": { "type": "boolean" },
         "mcpEnabled": { "type": "boolean" },
+        "mcpAuth": { "type": "string", "enum": ["", "oauth", "iap"] },
+        "mcpIapAudience": { "type": "string" },
         "mcpPublicUrl": { "type": "string" },
         "sessionPrincipalAdmission": {
           "type": "string",

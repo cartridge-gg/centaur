@@ -11,6 +11,18 @@ the chart still binds the sandbox-manager Role to it and runs api-rs as it. */ -
 {{- if and $apiRsServiceAccount.annotations (not $apiRsServiceAccountCreate) -}}
 {{- fail "apiRs.serviceAccount.annotations is set but apiRs.serviceAccount.create is false: the chart only annotates an account it creates" -}}
 {{- end -}}
+{{- /* The /mcp sign-in mode. api-rs refuses to start with a half-set IAP mode;
+the render fails first, so the mistake never reaches the cluster. */ -}}
+{{- $mcpAuth := default "" .Values.apiRs.mcpAuth -}}
+{{- if and (eq $mcpAuth "iap") (not .Values.apiRs.mcpIapAudience) -}}
+{{- fail "apiRs.mcpAuth=iap requires apiRs.mcpIapAudience: the audience IAP signs for (/projects/<number>/global/backendServices/<id>)" -}}
+{{- end -}}
+{{- if and .Values.apiRs.mcpIapAudience (ne $mcpAuth "iap") -}}
+{{- fail "apiRs.mcpIapAudience is set but apiRs.mcpAuth is not iap: /mcp would accept the Console-issued bearer" -}}
+{{- end -}}
+{{- if and (eq $mcpAuth "iap") (not $console.ssoEmailDomains) (not (hasKey .Values.apiRs.extraEnv "CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS")) -}}
+{{- fail "apiRs.mcpAuth=iap requires console.ssoEmailDomains: the Google Workspace domains that may call /mcp" -}}
+{{- end -}}
 {{- $secretFiles := include "centaur.secretFiles" . -}}
 {{- $sandboxNamespace := include "centaur.sandboxNamespace" . -}}
 {{- $sandboxNamespaceSplit := include "centaur.sandboxNamespaceSplit" . -}}
@@ -332,6 +344,14 @@ spec:
 {{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_ENABLED") }}
             - name: CENTAUR_MCP_ENABLED
               value: {{ .Values.apiRs.mcpEnabled | quote }}
+{{- end }}
+{{- if and $mcpAuth (not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_AUTH")) }}
+            - name: CENTAUR_MCP_AUTH
+              value: {{ $mcpAuth | quote }}
+{{- end }}
+{{- if and .Values.apiRs.mcpIapAudience (not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_IAP_AUDIENCE")) }}
+            - name: CENTAUR_MCP_IAP_AUDIENCE
+              value: {{ .Values.apiRs.mcpIapAudience | quote }}
 {{- end }}
             - name: IRON_CONTROL_SYNC_INFRA_SECRETS
               value: {{ .Values.apiRs.syncInfraSecrets | quote }}
