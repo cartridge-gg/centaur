@@ -83,7 +83,9 @@ check runs on every host, so an in-cluster caller that did not go through IAP
 gets 401. No MCP token exists in that mode: `/mcp/oauth/*`,
 `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`
 and `/.well-known/oauth-protected-resource[/mcp]` are not mounted and answer
-404. See `src/mcp/auth.rs` and the docs page "MCP behind Google IAP".
+404. With `CENTAUR_MCP_IAP_RESOURCE_METADATA=google` the 2 protected-resource
+paths are mounted and name Google, not the Console, as the authorization
+server. See `src/mcp/auth.rs` and the docs page "MCP behind Google IAP".
 
 ## Authorization
 

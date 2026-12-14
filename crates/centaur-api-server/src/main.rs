@@ -73,7 +73,11 @@ async fn async_main() -> Result<(), ServerError> {
         }
         // The rule that admits an account with no stated Workspace domain is
         // an operator's choice. The log shows which rule is in effect.
-        info!(hosted_domain = config.hosted_domain_rule(), "MCP IAP mode");
+        info!(
+            hosted_domain = config.hosted_domain_rule(),
+            resource_metadata = config.resource_metadata(),
+            "MCP IAP mode"
+        );
         let iap = Arc::new(McpIapAuth::new(config).map_err(ServerError::UnsupportedConfig)?);
         // Not a startup condition: Google's key server can be down for a
         // moment. The log line shows a closed egress path at once.

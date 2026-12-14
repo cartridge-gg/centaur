@@ -51,7 +51,10 @@ use crate::{
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
     hands::{create_hand_lease, touch_hand_lease},
-    mcp::{McpIapAuth, mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
+    mcp::{
+        McpIapAuth, mcp_enabled, mcp_get, mcp_iap_protected_resource_metadata, mcp_post,
+        mcp_protected_resource_metadata,
+    },
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
     types::{
@@ -442,17 +445,33 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
     if mcp_enabled() {
         app = app.route("/mcp", post(mcp_post).get(mcp_get));
         // The metadata tells a client where to get an MCP bearer. In IAP mode
-        // no such bearer exists, so the metadata is not served.
-        if state.mcp_iap().is_none() {
-            app = app
-                .route(
-                    "/.well-known/oauth-protected-resource",
-                    get(mcp_protected_resource_metadata),
-                )
-                .route(
-                    "/.well-known/oauth-protected-resource/mcp",
-                    get(mcp_protected_resource_metadata),
-                );
+        // no such bearer exists, so that metadata is not served. A deployment
+        // can select metadata that names Google in its place, for a client
+        // that sends a Google access token through IAP.
+        match state.mcp_iap() {
+            None => {
+                app = app
+                    .route(
+                        "/.well-known/oauth-protected-resource",
+                        get(mcp_protected_resource_metadata),
+                    )
+                    .route(
+                        "/.well-known/oauth-protected-resource/mcp",
+                        get(mcp_protected_resource_metadata),
+                    );
+            }
+            Some(iap) if iap.serves_resource_metadata() => {
+                app = app
+                    .route(
+                        "/.well-known/oauth-protected-resource",
+                        get(mcp_iap_protected_resource_metadata),
+                    )
+                    .route(
+                        "/.well-known/oauth-protected-resource/mcp",
+                        get(mcp_iap_protected_resource_metadata),
+                    );
+            }
+            Some(_) => {}
         }
     }
     let app = if state.auth().api_clients_enabled() {
