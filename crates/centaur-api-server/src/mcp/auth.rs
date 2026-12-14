@@ -14,6 +14,17 @@
 //! audience is refused on every host, so a caller that reaches api-rs without
 //! going through IAP gets nothing. api-rs does not start in IAP mode without an
 //! audience and an email domain list.
+//!
+//! `CENTAUR_MCP_IAP_HOSTED_DOMAIN` selects the rule for an assertion that
+//! states no Google Workspace domain (`hd`):
+//!
+//! - `required` (the default): the assertion is refused.
+//! - `optional`: the assertion is admitted when the domain of its email address
+//!   is allowed. IAP signs no `hd` for a request that it authenticated with an
+//!   OAuth access token, so a client that sends an access token needs this
+//!   rule.
+//!
+//! An `hd` that is present must be an allowed domain with each rule.
 
 use std::{
     collections::HashMap,
@@ -47,6 +58,7 @@ use crate::routes::AppState;
 
 const MCP_AUTH_ENV: &str = "CENTAUR_MCP_AUTH";
 const MCP_IAP_AUDIENCE_ENV: &str = "CENTAUR_MCP_IAP_AUDIENCE";
+const MCP_IAP_HOSTED_DOMAIN_ENV: &str = "CENTAUR_MCP_IAP_HOSTED_DOMAIN";
 const EMAIL_DOMAINS_ENV: &str = "CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS";
 
 /// The `user_identities.provider` of an identity IAP signed in. It is not the
@@ -85,16 +97,51 @@ pub enum McpAuthConfig {
 pub struct McpIapConfig {
     audience: String,
     email_domains: Vec<String>,
+    hosted_domain: HostedDomainRule,
+}
+
+impl McpIapConfig {
+    /// The rule for an assertion with no hosted domain, as
+    /// `CENTAUR_MCP_IAP_HOSTED_DOMAIN` spells it.
+    pub fn hosted_domain_rule(&self) -> &'static str {
+        self.hosted_domain.name()
+    }
+}
+
+/// The rule for an assertion that states no Google Workspace domain (`hd`).
+///
+/// IAP signs `hd` for a Workspace account that signed in through the browser
+/// or with a Google ID token. It signs no `hd` for a request that it
+/// authenticated with an OAuth access token, also for a Workspace account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostedDomainRule {
+    /// Refuse the assertion.
+    Required,
+    /// Admit the assertion when the domain of its email address is allowed.
+    /// The deployment must then make sure by other means that only accounts of
+    /// its organization get through IAP.
+    Optional,
+}
+
+impl HostedDomainRule {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
 }
 
 impl McpAuthConfig {
-    /// Reads `CENTAUR_MCP_AUTH`, `CENTAUR_MCP_IAP_AUDIENCE` and
-    /// `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`. An error is a startup error: a
-    /// wrong or half-set configuration must not select a mode by accident.
+    /// Reads `CENTAUR_MCP_AUTH`, `CENTAUR_MCP_IAP_AUDIENCE`,
+    /// `CENTAUR_MCP_IAP_HOSTED_DOMAIN` and `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`.
+    /// An error is a startup error: a wrong or half-set configuration must not
+    /// select a mode by accident.
     pub fn from_env() -> Result<Self, String> {
         Self::from_settings(
             env_setting(MCP_AUTH_ENV)?.as_deref(),
             env_setting(MCP_IAP_AUDIENCE_ENV)?.as_deref(),
+            env_setting(MCP_IAP_HOSTED_DOMAIN_ENV)?.as_deref(),
             crate::console::areas::auth_pages::sso_email_domains(),
         )
     }
@@ -102,9 +149,13 @@ impl McpAuthConfig {
     fn from_settings(
         mode: Option<&str>,
         audience: Option<&str>,
+        hosted_domain: Option<&str>,
         email_domains: Vec<String>,
     ) -> Result<Self, String> {
         let audience = audience.map(str::trim).filter(|value| !value.is_empty());
+        let hosted_domain = hosted_domain
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
         let iap = match mode
             .map(|value| value.trim().to_ascii_lowercase())
             .as_deref()
@@ -125,8 +176,25 @@ impl McpAuthConfig {
                     "{MCP_IAP_AUDIENCE_ENV} is set, but {MCP_AUTH_ENV} is not 'iap'"
                 ));
             }
+            // The same for the other setting of the IAP mode.
+            if hosted_domain.is_some() {
+                return Err(format!(
+                    "{MCP_IAP_HOSTED_DOMAIN_ENV} is set, but {MCP_AUTH_ENV} is not 'iap'"
+                ));
+            }
             return Ok(Self::OAuth);
         }
+        // A value that is not one of the 2 names is an error: a spelling
+        // mistake must not select a rule.
+        let hosted_domain = match hosted_domain.as_deref() {
+            None | Some("required") => HostedDomainRule::Required,
+            Some("optional") => HostedDomainRule::Optional,
+            Some(other) => {
+                return Err(format!(
+                    "{MCP_IAP_HOSTED_DOMAIN_ENV} must be 'required' or 'optional'; got '{other}'"
+                ));
+            }
+        };
         let Some(audience) = audience else {
             return Err(format!(
                 "{MCP_AUTH_ENV}=iap requires {MCP_IAP_AUDIENCE_ENV} \
@@ -153,6 +221,7 @@ impl McpAuthConfig {
         Ok(Self::Iap(McpIapConfig {
             audience: audience.to_owned(),
             email_domains,
+            hosted_domain,
         }))
     }
 
@@ -183,6 +252,7 @@ fn env_setting(name: &str) -> Result<Option<String>, String> {
 pub struct McpIapAuth {
     verifier: IapVerifier,
     email_domains: Vec<String>,
+    hosted_domain: HostedDomainRule,
     identities: Mutex<HashMap<String, ResolvedIdentity>>,
 }
 
@@ -199,6 +269,7 @@ impl std::fmt::Debug for McpIapAuth {
             .debug_struct("McpIapAuth")
             .field("verifier", &self.verifier)
             .field("email_domains", &self.email_domains)
+            .field("hosted_domain", &self.hosted_domain)
             .finish_non_exhaustive()
     }
 }
@@ -218,6 +289,7 @@ impl McpIapAuth {
         Self {
             verifier: IapVerifier::new(config.audience, jwks_url, http),
             email_domains: config.email_domains,
+            hosted_domain: config.hosted_domain,
             identities: Mutex::new(HashMap::new()),
         }
     }
@@ -276,9 +348,7 @@ impl McpIapAuth {
             .await
             .map_err(Refusal::Assertion)?;
         let identity = verified.insert(identity);
-        if !self.domain_allowed(identity) {
-            return Err(Refusal::Domain);
-        }
+        self.check_domains(identity)?;
         if let Some(principal) = self.remembered(identity) {
             return Ok(principal);
         }
@@ -294,9 +364,24 @@ impl McpIapAuth {
     /// Both the Workspace domain Google states and the domain of the address
     /// must be allowed. An address in an allowed domain that belongs to another
     /// Workspace, or the reverse, is refused.
-    fn domain_allowed(&self, identity: &IapIdentity) -> bool {
+    ///
+    /// An assertion that states no Workspace domain is refused as one that
+    /// names no account that can be admitted, unless the rule is `optional`.
+    /// With that rule the domain of the address decides alone.
+    fn check_domains(&self, identity: &IapIdentity) -> Result<(), Refusal> {
         let allowed = |domain: &str| self.email_domains.iter().any(|entry| entry == domain);
-        allowed(&identity.hosted_domain) && email_domain(&identity.email).is_some_and(allowed)
+        match (identity.hosted_domain.as_deref(), self.hosted_domain) {
+            (Some(domain), _) if !allowed(domain) => return Err(Refusal::Domain),
+            (Some(_), _) | (None, HostedDomainRule::Optional) => {}
+            (None, HostedDomainRule::Required) => {
+                return Err(Refusal::Assertion(IapError::Identity));
+            }
+        }
+        if email_domain(&identity.email).is_some_and(allowed) {
+            Ok(())
+        } else {
+            Err(Refusal::Domain)
+        }
     }
 
     fn remembered(&self, identity: &IapIdentity) -> Option<McpPrincipal> {
@@ -558,7 +643,9 @@ mod tests {
     use super::{
         super::{
             MCP_ENV_LOCK,
-            iap::testing::{AUDIENCE, KeyServer, Signer, claims, key_server},
+            iap::testing::{
+                AUDIENCE, KeyServer, Signer, claims, claims_without_hosted_domain, key_server,
+            },
             mcp_tests::{EnvGuard, test_jwt},
         },
         *,
@@ -571,8 +658,11 @@ mod tests {
         vec![DOMAIN.to_owned()]
     }
 
-    fn iap_config() -> McpIapConfig {
-        match McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), domains()).unwrap() {
+    /// `hosted_domain` is the value of `CENTAUR_MCP_IAP_HOSTED_DOMAIN`.
+    fn iap_config(hosted_domain: Option<&str>) -> McpIapConfig {
+        match McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), hosted_domain, domains())
+            .unwrap()
+        {
             McpAuthConfig::Iap(config) => config,
             McpAuthConfig::OAuth => unreachable!("the mode is iap"),
         }
@@ -592,10 +682,18 @@ mod tests {
 
     impl Harness {
         async fn new(state: AppState) -> Self {
+            Self::with_hosted_domain_rule(state, None).await
+        }
+
+        /// `rule` is the value of `CENTAUR_MCP_IAP_HOSTED_DOMAIN`.
+        async fn with_hosted_domain_rule(state: AppState, rule: Option<&str>) -> Self {
             let signer = Signer::new("k1");
             let keys = key_server(vec![signer.jwk()]).await;
-            let auth =
-                McpIapAuth::with_key_source(iap_config(), keys.url.clone(), reqwest::Client::new());
+            let auth = McpIapAuth::with_key_source(
+                iap_config(rule),
+                keys.url.clone(),
+                reqwest::Client::new(),
+            );
             let state = state.with_mcp_iap(auth);
             Self {
                 app: build_router_with_app_state(state.clone()),
@@ -613,9 +711,24 @@ mod tests {
             Self::new(AppState::unready(ApiAuthConfig::testing("test-secret"))).await
         }
 
+        async fn without_database_and_optional_hosted_domain() -> Self {
+            Self::with_hosted_domain_rule(
+                AppState::unready(ApiAuthConfig::testing("test-secret")),
+                Some("optional"),
+            )
+            .await
+        }
+
         fn assertion(&self, subject: &str, email: &str, hosted_domain: &str) -> String {
             self.signer
                 .assertion(claims(now(), subject, email, hosted_domain))
+        }
+
+        /// An assertion as IAP signs it for a request that it authenticated
+        /// with an OAuth access token: with no `hd`.
+        fn assertion_without_hosted_domain(&self, subject: &str, email: &str) -> String {
+            self.signer
+                .assertion(claims_without_hosted_domain(now(), subject, email))
         }
 
         async fn post(&self, headers: &[(&str, &str)], body: Value) -> Response {
@@ -673,11 +786,11 @@ mod tests {
     #[test]
     fn the_default_mode_is_oauth() {
         assert_eq!(
-            McpAuthConfig::from_settings(None, None, Vec::new()).unwrap(),
+            McpAuthConfig::from_settings(None, None, None, Vec::new()).unwrap(),
             McpAuthConfig::OAuth
         );
         assert_eq!(
-            McpAuthConfig::from_settings(Some("oauth"), None, domains()).unwrap(),
+            McpAuthConfig::from_settings(Some("oauth"), None, None, domains()).unwrap(),
             McpAuthConfig::OAuth
         );
         assert_eq!(McpAuthConfig::OAuth.mode(), "oauth");
@@ -686,18 +799,20 @@ mod tests {
     #[test]
     fn iap_mode_needs_an_audience_and_a_domain_list() {
         let config =
-            McpAuthConfig::from_settings(Some(" IAP "), Some(AUDIENCE), domains()).unwrap();
+            McpAuthConfig::from_settings(Some(" IAP "), Some(AUDIENCE), None, domains()).unwrap();
         assert_eq!(config.mode(), "iap");
         assert_eq!(
             config,
             McpAuthConfig::Iap(McpIapConfig {
                 audience: AUDIENCE.to_owned(),
                 email_domains: domains(),
+                hosted_domain: HostedDomainRule::Required,
             })
         );
 
         for audience in [None, Some(""), Some("  ")] {
-            let error = McpAuthConfig::from_settings(Some("iap"), audience, domains()).unwrap_err();
+            let error =
+                McpAuthConfig::from_settings(Some("iap"), audience, None, domains()).unwrap_err();
             assert!(error.contains("CENTAUR_MCP_IAP_AUDIENCE"), "{error}");
         }
         // A client id or a URL is not the audience IAP signs for.
@@ -705,13 +820,13 @@ mod tests {
             "1234.apps.googleusercontent.com",
             "https://mcp.example.test/mcp",
         ] {
-            let error =
-                McpAuthConfig::from_settings(Some("iap"), Some(audience), domains()).unwrap_err();
+            let error = McpAuthConfig::from_settings(Some("iap"), Some(audience), None, domains())
+                .unwrap_err();
             assert!(error.contains("backendServices"), "{error}");
         }
         for empty in [Vec::new(), vec![String::new(), "  ".to_owned()]] {
             let error =
-                McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), empty).unwrap_err();
+                McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), None, empty).unwrap_err();
             assert!(
                 error.contains("CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS"),
                 "{error}"
@@ -722,16 +837,68 @@ mod tests {
     #[test]
     fn a_wrong_or_half_set_mode_is_a_startup_error() {
         for mode in ["", "  ", "IAP-only", "true", "bearer"] {
-            let error =
-                McpAuthConfig::from_settings(Some(mode), Some(AUDIENCE), domains()).unwrap_err();
+            let error = McpAuthConfig::from_settings(Some(mode), Some(AUDIENCE), None, domains())
+                .unwrap_err();
             assert!(error.contains("CENTAUR_MCP_AUTH"), "{mode:?}: {error}");
         }
         // The mode setting was lost, the audience stayed: do not go back to the
         // bearer without a sign.
         for mode in [None, Some("oauth")] {
-            let error = McpAuthConfig::from_settings(mode, Some(AUDIENCE), domains()).unwrap_err();
+            let error =
+                McpAuthConfig::from_settings(mode, Some(AUDIENCE), None, domains()).unwrap_err();
             assert!(error.contains("is not 'iap'"), "{mode:?}: {error}");
         }
+    }
+
+    #[test]
+    fn the_hosted_domain_rule_is_required_unless_it_is_set_to_optional() {
+        let rule = |value: Option<&str>| {
+            McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), value, domains()).map(
+                |config| match config {
+                    McpAuthConfig::Iap(config) => config.hosted_domain,
+                    McpAuthConfig::OAuth => unreachable!("the mode is iap"),
+                },
+            )
+        };
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("required"),
+            Some(" Required "),
+        ] {
+            assert_eq!(rule(value), Ok(HostedDomainRule::Required), "{value:?}");
+        }
+        for value in [Some("optional"), Some(" OPTIONAL ")] {
+            assert_eq!(rule(value), Ok(HostedDomainRule::Optional), "{value:?}");
+        }
+        // A value that is not one of the 2 names selects no rule.
+        for value in ["false", "true", "off", "none", "opt", "optional,required"] {
+            let error = rule(Some(value)).unwrap_err();
+            assert!(
+                error.contains("CENTAUR_MCP_IAP_HOSTED_DOMAIN"),
+                "{value:?}: {error}"
+            );
+        }
+        // The rule is a setting of the IAP mode only.
+        for mode in [None, Some("oauth")] {
+            let error =
+                McpAuthConfig::from_settings(mode, None, Some("optional"), domains()).unwrap_err();
+            assert!(
+                error.contains("CENTAUR_MCP_IAP_HOSTED_DOMAIN") && error.contains("is not 'iap'"),
+                "{mode:?}: {error}"
+            );
+            // A blank value is a setting that is not set.
+            assert_eq!(
+                McpAuthConfig::from_settings(mode, None, Some("  "), domains()).unwrap(),
+                McpAuthConfig::OAuth
+            );
+        }
+        assert_eq!(iap_config(None).hosted_domain_rule(), "required");
+        assert_eq!(
+            iap_config(Some("optional")).hosted_domain_rule(),
+            "optional"
+        );
     }
 
     #[test]
@@ -855,6 +1022,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_assertion_with_no_hosted_domain_is_refused_by_default() {
+        let harness = Harness::without_database().await;
+        let assertion =
+            harness.assertion_without_hosted_domain("accounts.google.com:1", "a@example.com");
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        // The answer of an assertion that is not valid.
+        assert_refused(&response, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await["error"],
+            "missing or invalid IAP assertion"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_optional_rule_admits_no_hosted_domain_only_with_an_allowed_address() {
+        let harness = Harness::without_database_and_optional_hosted_domain().await;
+        // Admitted: the request gets as far as the Console database, which this
+        // harness does not have.
+        let assertion =
+            harness.assertion_without_hosted_domain("accounts.google.com:1", "a@example.com");
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        assert_refused(&response, StatusCode::SERVICE_UNAVAILABLE);
+        // The address decides alone, so an address in another domain is refused.
+        let assertion =
+            harness.assertion_without_hosted_domain("accounts.google.com:1", "a@other.test");
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        assert_refused(&response, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_optional_rule_still_checks_a_hosted_domain_that_is_present() {
+        let harness = Harness::without_database_and_optional_hosted_domain().await;
+        // An allowed address that another Workspace holds.
+        let assertion = harness.assertion("accounts.google.com:1", "a@example.com", "other.test");
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        assert_refused(&response, StatusCode::FORBIDDEN);
+        // The allowed Workspace, with an address in another domain.
+        let assertion = harness.assertion("accounts.google.com:1", "a@other.test", DOMAIN);
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        assert_refused(&response, StatusCode::FORBIDDEN);
+        // The allowed Workspace and an allowed address pass, as with the
+        // default rule.
+        let assertion = harness.assertion("accounts.google.com:1", "a@example.com", DOMAIN);
+        let response = harness.ping(&[(IAP_ASSERTION_HEADER, &assertion)]).await;
+        assert_refused(&response, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn a_valid_assertion_with_no_console_database_is_unavailable() {
         let harness = Harness::without_database().await;
         let assertion = harness.assertion("accounts.google.com:1", "a@example.com", DOMAIN);
@@ -866,7 +1081,7 @@ mod tests {
     async fn no_keys_means_unavailable_not_admitted() {
         let signer = Signer::new("k1");
         let auth = McpIapAuth::with_key_source(
-            iap_config(),
+            iap_config(None),
             "http://127.0.0.1:9/unreachable".to_owned(),
             reqwest::Client::new(),
         );
@@ -1018,11 +1233,16 @@ mod tests {
 
         impl Fixture {
             async fn new() -> Option<Self> {
+                Self::with_hosted_domain_rule(None).await
+            }
+
+            /// `rule` is the value of `CENTAUR_MCP_IAP_HOSTED_DOMAIN`.
+            async fn with_hosted_domain_rule(rule: Option<&str>) -> Option<Self> {
                 let pool = test_pool().await?;
                 let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
                     .with_console_write_db(pool.clone());
                 Some(Self {
-                    harness: Harness::new(state).await,
+                    harness: Harness::with_hosted_domain_rule(state, rule).await,
                     pool,
                     unique: unique(),
                 })
@@ -1147,6 +1367,42 @@ mod tests {
             assert_eq!(fixture.whoami(&subject, &email).await, principals[0]);
             assert_eq!(fixture.users(&email).await.len(), 1);
             assert_eq!(fixture.identities(user_id).await.len(), 1);
+            assert_eq!(fixture.principals(user_id).await, principals);
+        }
+
+        #[tokio::test]
+        async fn an_account_is_the_same_user_with_and_without_a_hosted_domain() {
+            let Some(fixture) = Fixture::with_hosted_domain_rule(Some("optional")).await else {
+                return;
+            };
+            let (subject, email) = (fixture.subject("token"), fixture.email("token"));
+
+            // A first call with no hosted domain creates the user.
+            let assertion = fixture
+                .harness
+                .assertion_without_hosted_domain(&subject, &email);
+            let response = fixture
+                .harness
+                .ping(&[(IAP_ASSERTION_HEADER, &assertion)])
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let users = fixture.users(&email).await;
+            assert_eq!(users.len(), 1);
+            let (user_id, status, admin) = users[0].clone();
+            assert_eq!(status, "active");
+            assert!(!admin, "a first MCP call never makes an admin");
+            let principals = fixture.principals(user_id).await;
+            assert_eq!(principals.len(), 1);
+
+            // The same account with a hosted domain is the same user, with the
+            // same identity and principal.
+            fixture.forget();
+            assert_eq!(fixture.whoami(&subject, &email).await, principals[0]);
+            assert_eq!(fixture.users(&email).await.len(), 1);
+            assert_eq!(
+                fixture.identities(user_id).await,
+                vec![(IAP_IDENTITY_PROVIDER.to_owned(), subject.clone())]
+            );
             assert_eq!(fixture.principals(user_id).await, principals);
         }
 
