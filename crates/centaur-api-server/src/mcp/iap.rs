@@ -10,7 +10,9 @@
 //!
 //! Who may pass is IAP's decision (its IAM grants on the backend service). This
 //! module proves that a request came through IAP for this backend, and reads
-//! the Google Workspace account IAP signed in.
+//! the Google account IAP signed in. It reads the Google Workspace domain of
+//! the account (`hd`) when the assertion states one. The caller decides if an
+//! account with no stated domain is admitted.
 
 use std::{
     collections::HashMap,
@@ -69,7 +71,7 @@ pub(crate) enum IapError {
     Audience,
     #[error("IAP assertion is expired, not yet valid, or lives too long")]
     Lifetime,
-    #[error("IAP assertion does not name a Google Workspace account")]
+    #[error("IAP assertion does not name an account that can be admitted")]
     Identity,
     #[error("IAP signing keys are unavailable")]
     KeysUnavailable,
@@ -92,7 +94,7 @@ impl IapError {
     }
 }
 
-/// The Google Workspace account an IAP assertion carries.
+/// The Google account an IAP assertion carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IapIdentity {
     /// IAP's stable id of the account, `accounts.google.com:<id>`. An email
@@ -100,8 +102,11 @@ pub(crate) struct IapIdentity {
     pub(crate) subject: String,
     /// The account's email address, lowercased.
     pub(crate) email: String,
-    /// The Google Workspace domain of the account (`hd`), lowercased.
-    pub(crate) hosted_domain: String,
+    /// The Google Workspace domain of the account (`hd`), lowercased. `None`
+    /// when the assertion has no `hd` claim. IAP leaves the claim out for an
+    /// account with no Workspace domain, and for each request that it
+    /// authenticated with an OAuth access token (a Workspace account also).
+    pub(crate) hosted_domain: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +289,12 @@ impl IapVerifier {
             return Err(IapError::Identity);
         }
         let email = non_empty_lowercase(claims.email).ok_or(IapError::Identity)?;
-        let hosted_domain = non_empty_lowercase(claims.hd).ok_or(IapError::Identity)?;
+        // An absent `hd` is not an error here: the caller has the rule for it.
+        // A claim that is present must have a value.
+        let hosted_domain = match claims.hd {
+            None => None,
+            Some(domain) => Some(non_empty_lowercase(Some(domain)).ok_or(IapError::Identity)?),
+        };
         Ok(IapIdentity {
             subject,
             email,
@@ -475,6 +485,16 @@ pub(crate) mod testing {
         })
     }
 
+    /// The claims IAP signs with no `hd`, as for a request that it
+    /// authenticated with an OAuth access token.
+    pub(crate) fn claims_without_hosted_domain(now: i64, subject: &str, email: &str) -> Value {
+        json!({
+            "iss": IAP_ISSUER, "aud": AUDIENCE, "sub": subject,
+            "email": email,
+            "iat": now - 10, "exp": now + 590,
+        })
+    }
+
     /// A local key server. `hits` counts the fetches; while `down` is set it
     /// answers 503.
     pub(crate) struct KeyServer {
@@ -557,7 +577,7 @@ mod tests {
             .unwrap();
         assert_eq!(identity.subject, "accounts.google.com:1");
         assert_eq!(identity.email, "operator@example.com");
-        assert_eq!(identity.hosted_domain, "example.com");
+        assert_eq!(identity.hosted_domain.as_deref(), Some("example.com"));
     }
 
     #[tokio::test]
@@ -632,7 +652,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_an_identity_that_is_not_a_workspace_account() {
+    async fn reads_an_assertion_with_no_hosted_domain() {
+        let signer = Signer::new("k1");
+        let (verifier, _) = verifier(&signer).await;
+        // IAP signs no `hd` for a request that it authenticated with an OAuth
+        // access token, and for an account with no Workspace domain. The
+        // admission has the rule for such an account.
+        let absent =
+            testing::claims_without_hosted_domain(NOW, "accounts.google.com:1", "A@Example.com");
+        let identity = verifier
+            .verify(&signer.assertion(absent), NOW)
+            .await
+            .unwrap();
+        assert_eq!(identity.subject, "accounts.google.com:1");
+        assert_eq!(identity.email, "a@example.com");
+        assert_eq!(identity.hosted_domain, None);
+
+        let mut null = claims();
+        null["hd"] = Value::Null;
+        let identity = verifier.verify(&signer.assertion(null), NOW).await.unwrap();
+        assert_eq!(identity.hosted_domain, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_identity_that_cannot_be_admitted() {
         let signer = Signer::new("k1");
         let (verifier, _) = verifier(&signer).await;
         let refused = async |edit: &dyn Fn(&mut Value)| {
@@ -643,18 +686,12 @@ mod tests {
                 .await
                 .unwrap_err()
         };
-        // A consumer account has no hosted domain.
-        assert_eq!(
-            refused(&|c| {
-                c.as_object_mut().unwrap().remove("hd");
-            })
-            .await,
-            IapError::Identity
-        );
+        // A hosted domain that is present must have a value.
         assert_eq!(
             refused(&|c| c["hd"] = json!("  ")).await,
             IapError::Identity
         );
+        assert_eq!(refused(&|c| c["hd"] = json!("")).await, IapError::Identity);
         assert_eq!(
             refused(&|c| {
                 c.as_object_mut().unwrap().remove("email");

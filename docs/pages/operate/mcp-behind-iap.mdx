@@ -47,9 +47,12 @@ api-rs refuses the request unless each of these checks passes:
 5. The assertion is not expired, is not from the future, and has a life of
    660 seconds or less.
 6. The assertion names a Google account (`sub` starts with
-   `accounts.google.com:`) and has an `email` and a Workspace domain (`hd`).
-7. The Workspace domain and the domain of the email address are in
-   `console.ssoEmailDomains`.
+   `accounts.google.com:`) and has an `email`.
+7. The assertion has a Workspace domain (`hd`). With
+   `apiRs.mcpIapHostedDomain: optional`, an assertion with no `hd` passes this
+   check. See [Assertions with no Workspace domain](#assertions-with-no-workspace-domain).
+8. The Workspace domain, if the assertion has one, and the domain of the email
+   address are in `console.ssoEmailDomains`.
 
 Then api-rs finds the Console user:
 
@@ -71,13 +74,55 @@ inside the cluster. A caller that goes around IAP gets 401.
 
 | Result | Status |
 | --- | --- |
-| No header, more than 1 header, or a header that fails checks 2 to 6 | 401, with no `WWW-Authenticate` header |
-| Domain not allowed, address linked to a different account, disabled user | 403 |
+| No header, more than 1 header, or a header that fails checks 2 to 7 | 401, with no `WWW-Authenticate` header |
+| Domain not allowed (check 8), address linked to a different account, disabled user | 403 |
 | Google's keys are not available, or the Console database is not available | 503 |
 
 api-rs fetches Google's keys again each hour. If a fetch fails, api-rs uses
 the last keys for a maximum of 24 hours after it fetched them. After that it
 refuses each request until a fetch succeeds.
+
+## Assertions with no Workspace domain
+
+IAP puts the claim `hd` (the Google Workspace domain of the account) in the
+assertion when a person signs in through the browser, and when the client
+sends a Google ID token. IAP puts no `hd` in the assertion when the client
+sends an OAuth access token. This is also true for a Google Workspace account.
+
+`apiRs.mcpIapHostedDomain` selects what api-rs does with an assertion that has
+no `hd`:
+
+| Value | An assertion with no `hd` |
+| --- | --- |
+| Empty or `required` (the default) | Refused with 401. The `reason` in the log line is `identity`. |
+| `optional` | Admitted when the domain of the email address is in `console.ssoEmailDomains`. |
+
+With each value:
+
+- An `hd` that is present must be in `console.ssoEmailDomains`.
+- An `hd` that is present and has no value is refused with 401.
+- An account is the same Console user with an ID token and with an access
+  token, because IAP states the same `sub` for the two.
+
+Set `optional` only when an MCP client must send an OAuth access token. An
+example is a client that signs in to Google with the standard OAuth flow.
+
+:::warning
+With `optional`, api-rs has no statement from Google that the account is in
+your Google Workspace. The email address alone is not such a statement. Before
+you set `optional`, make sure that the 2 conditions below are true. Keep them
+true.
+:::
+
+1. Each OAuth client in the programmatic access list of the IAP settings has
+   the user type **Internal**. Google gives the tokens of such a client only
+   to accounts of your organization. IAP accepts an access token only from a
+   client in that list.
+2. Only accounts and groups of your organization have the IAM role
+   `roles/iap.httpsResourceAccessor` on the backend service.
+
+At startup, api-rs writes the rule in 1 log line: `MCP IAP mode`, with the
+field `hosted_domain`.
 
 ## Configure
 
@@ -115,10 +160,15 @@ The chart refuses to render, and api-rs refuses to start, when:
 - `apiRs.mcpIapAudience` is set and `apiRs.mcpAuth` is not `iap`. This prevents
   a silent return to the bearer token when the mode setting is lost.
 - `CENTAUR_MCP_AUTH` has a value other than `oauth` or `iap`.
+- `apiRs.mcpIapHostedDomain` is set and `apiRs.mcpAuth` is not `iap`.
+- `apiRs.mcpIapHostedDomain` has a value other than `required` or `optional`.
 
-An MCP client must send a credential that IAP accepts, for example a Google ID
-token in the `Authorization` header. A client that can only do the MCP OAuth
-flow cannot connect in this mode.
+An MCP client must send a credential that IAP accepts in the `Authorization`
+header: a Google ID token, or an OAuth access token (see
+[Assertions with no Workspace domain](#assertions-with-no-workspace-domain)).
+api-rs serves no OAuth metadata in this mode. A client that finds its sign-in
+service through the MCP OAuth discovery cannot connect, unless the deployment
+serves that metadata by other means.
 
 ## Log lines for alerts
 
@@ -137,6 +187,10 @@ Values of `reason`: `no_assertion`, `repeated_assertion`, `malformed`,
 `algorithm`, `unknown_key`, `signature`, `issuer`, `audience`, `lifetime`,
 `identity`, `keys_unavailable`, `domain`, `subject_conflict`, `disabled`,
 `email`, `unavailable`.
+
+`identity` is also the reason for an assertion with no `hd` when the rule is
+`required`. The signature of such an assertion is correct, so the line has the
+fields `email` and `subject`.
 
 ## Stop access
 

@@ -15,6 +15,10 @@ the render fails first, so the mistake never reaches the cluster. */ -}}
 {{- if and .Values.apiRs.mcpIapAudience (ne $mcpAuth "iap") -}}
 {{- fail "apiRs.mcpIapAudience is set but apiRs.mcpAuth is not iap: /mcp would accept the Console-issued bearer" -}}
 {{- end -}}
+{{- $mcpIapHostedDomain := default "" .Values.apiRs.mcpIapHostedDomain -}}
+{{- if and $mcpIapHostedDomain (ne $mcpAuth "iap") -}}
+{{- fail "apiRs.mcpIapHostedDomain is set but apiRs.mcpAuth is not iap: it is a setting of the IAP mode" -}}
+{{- end -}}
 {{- if and (eq $mcpAuth "iap") (not $console.ssoEmailDomains) (not (hasKey .Values.apiRs.extraEnv "CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS")) -}}
 {{- fail "apiRs.mcpAuth=iap requires console.ssoEmailDomains: the Google Workspace domains that may call /mcp" -}}
 {{- end -}}
@@ -351,6 +355,10 @@ spec:
 {{- if and .Values.apiRs.mcpIapAudience (not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_IAP_AUDIENCE")) }}
             - name: CENTAUR_MCP_IAP_AUDIENCE
               value: {{ .Values.apiRs.mcpIapAudience | quote }}
+{{- end }}
+{{- if and $mcpIapHostedDomain (not (hasKey .Values.apiRs.extraEnv "CENTAUR_MCP_IAP_HOSTED_DOMAIN")) }}
+            - name: CENTAUR_MCP_IAP_HOSTED_DOMAIN
+              value: {{ $mcpIapHostedDomain | quote }}
 {{- end }}
             - name: IRON_CONTROL_SYNC_INFRA_SECRETS
               value: {{ .Values.apiRs.syncInfraSecrets | quote }}
