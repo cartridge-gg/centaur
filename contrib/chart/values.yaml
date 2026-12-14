@@ -820,6 +820,18 @@ apiRs:
   #     Google IAP" before you set it.
   # An hd that is present must be in console.ssoEmailDomains with each value.
   mcpIapHostedDomain: ""
+  # The protected-resource metadata of /mcp (RFC 9728) in IAP mode. Rendered
+  # as CENTAUR_MCP_IAP_RESOURCE_METADATA when set. Set only with mcpAuth: iap.
+  #   "" or "none": not served. The metadata paths answer 404.
+  #   "google": api-rs serves a document that names Google as the
+  #     authorization server, at /.well-known/oauth-protected-resource and
+  #     /.well-known/oauth-protected-resource/mcp. An MCP client that has an
+  #     OAuth client of its own can then sign in to Google and send the access
+  #     token. Requires mcpIapHostedDomain: optional. The deployment must
+  #     publish the 2 paths through a route that has no IAP. Read "Let an MCP
+  #     client find the sign-in service" in the docs page "Put the MCP server
+  #     behind Google IAP".
+  mcpIapResourceMetadata: ""
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.

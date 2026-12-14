@@ -524,6 +524,7 @@
         "mcpAuth": { "type": "string", "enum": ["", "oauth", "iap"] },
         "mcpIapAudience": { "type": "string" },
         "mcpIapHostedDomain": { "type": "string", "enum": ["", "required", "optional"] },
+        "mcpIapResourceMetadata": { "type": "string", "enum": ["", "none", "google"] },
         "mcpPublicUrl": { "type": "string" },
         "sessionPrincipalAdmission": {
           "type": "string",
