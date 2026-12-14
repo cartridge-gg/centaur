@@ -523,6 +523,7 @@
         "mcpEnabled": { "type": "boolean" },
         "mcpAuth": { "type": "string", "enum": ["", "oauth", "iap"] },
         "mcpIapAudience": { "type": "string" },
+        "mcpIapHostedDomain": { "type": "string", "enum": ["", "required", "optional"] },
         "mcpPublicUrl": { "type": "string" },
         "sessionPrincipalAdmission": {
           "type": "string",

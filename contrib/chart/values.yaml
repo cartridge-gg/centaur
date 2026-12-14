@@ -807,6 +807,19 @@ apiRs:
   # An assertion for another backend is refused. Rendered as
   # CENTAUR_MCP_IAP_AUDIENCE. Set only with mcpAuth: iap.
   mcpIapAudience: ""
+  # The rule for an IAP assertion that states no Google Workspace domain (hd).
+  # Rendered as CENTAUR_MCP_IAP_HOSTED_DOMAIN when set. Set only with
+  # mcpAuth: iap.
+  #   "" or "required": api-rs refuses the assertion.
+  #   "optional": api-rs admits the assertion when the domain of its email
+  #     address is in console.ssoEmailDomains. IAP signs no hd for a request
+  #     that it authenticated with an OAuth access token, so an MCP client
+  #     that sends an access token needs this value. Then the hd check does
+  #     not show that the account is in your organization: read "Assertions
+  #     with no Workspace domain" in the docs page "Put the MCP server behind
+  #     Google IAP" before you set it.
+  # An hd that is present must be in console.ssoEmailDomains with each value.
+  mcpIapHostedDomain: ""
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.
