@@ -790,6 +790,23 @@ apiRs:
   # OAuth protected-resource metadata, and api-rs starts no Code Mode sandboxes.
   # Rendered as CENTAUR_MCP_ENABLED.
   mcpEnabled: true
+  # How /mcp knows the caller. Rendered as CENTAUR_MCP_AUTH when set.
+  #   "" or "oauth": the bearer that the Console's MCP OAuth pages issue,
+  #     checked with CENTAUR_JWT_SIGNING_SECRET.
+  #   "iap": for a deployment that puts /mcp behind Google Cloud IAP. api-rs
+  #     takes the identity from the header IAP signs and admits nothing else:
+  #     it checks the signature against Google's keys, the audience below, and
+  #     that the account is in console.ssoEmailDomains. A first call creates
+  #     the Console user (active, never an admin). The MCP bearer is not read,
+  #     and the OAuth pages and metadata that lead to it answer 404. Requires
+  #     mcpIapAudience and console.ssoEmailDomains, and egress from api-rs to
+  #     https://www.gstatic.com for the keys.
+  mcpAuth: ""
+  # The audience IAP signs for: /projects/<project number>/global/
+  # backendServices/<backend service id> of the backend that serves /mcp.
+  # An assertion for another backend is refused. Rendered as
+  # CENTAUR_MCP_IAP_AUDIENCE. Set only with mcpAuth: iap.
+  mcpIapAudience: ""
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.

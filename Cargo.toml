@@ -21,6 +21,7 @@ unimplemented = "warn"
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
+aws-lc-rs = "1"
 absurd-sdk = { path = "crates/absurd-sdk" }
 axum = "0.8.9"
 bytes = { version = "1", features = ["serde"] }

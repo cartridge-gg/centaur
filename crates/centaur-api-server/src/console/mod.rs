@@ -22,7 +22,7 @@ pub(crate) mod sandbox;
 pub(crate) mod session_cookie;
 mod static_files;
 #[cfg(test)]
-mod tests_db;
+pub(crate) mod tests_db;
 
 use axum::{
     Router,
@@ -41,8 +41,11 @@ pub(crate) const LOGIN_PATH: &str = "/login";
 /// Every enabled Console route. Compiled only when `CONSOLE_SESSION_SECRET`
 /// and `CENTAUR_CONSOLE_PUBLIC_URL` are configured.
 pub(crate) fn router(state: AppState) -> Router<AppState> {
+    // The MCP OAuth pages issue the bearer `/mcp` takes in its default mode.
+    // In IAP mode that bearer is not accepted, so the pages are not mounted.
+    let mcp_oauth = state.mcp_iap().is_none();
     Router::new()
-        .merge(areas::pages(pages::router()))
+        .merge(areas::pages(pages::router(), mcp_oauth))
         .merge(assets::router())
         .merge(static_files::router())
         .nest("/api/v1/console", console_router(state.clone()))

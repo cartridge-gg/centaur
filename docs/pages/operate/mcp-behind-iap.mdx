@@ -1,0 +1,145 @@
+---
+title: Put the MCP server behind Google IAP
+description: Make Google Cloud Identity-Aware Proxy the only sign-in for Centaur's /mcp endpoint. api-rs checks the header that IAP signs and accepts no other credential.
+---
+
+# Put the MCP server behind Google IAP
+
+In the default mode, an MCP client signs in through the Console's OAuth pages.
+The Console gives the client a bearer token that api-rs checks with
+`CENTAUR_JWT_SIGNING_SECRET`. That secret is stored in the cluster. A person who
+reads it can sign a token for any principal.
+
+The IAP mode removes that token. Google Cloud
+[Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview)
+(IAP) signs in each person, and api-rs takes the identity from the header that
+IAP signs. api-rs holds only Google's public keys, so no secret in the cluster
+can make an MCP identity.
+
+Use this mode when:
+
+- `/mcp` is published through a Google Cloud load balancer, and
+- each MCP user has a Google Workspace account.
+
+## What changes in IAP mode
+
+| Item | Default mode (`oauth`) | IAP mode (`iap`) |
+| --- | --- | --- |
+| Proof of identity | A bearer token that the Console signs (HS256) | The header `x-goog-iap-jwt-assertion` that IAP signs (ES256) |
+| The MCP bearer token | Accepted | Not read. A request with a valid token and no IAP header gets 401. |
+| `/mcp/oauth/*` and the OAuth metadata paths | Served | 404 |
+| Who can call | A person who can sign in to the Console | A person that IAP lets through, with an account in `console.ssoEmailDomains` |
+| First call of a new person | The Console sign-in creates the user | api-rs creates the user: active, never an admin |
+
+`GET /mcp` answers 405 in the two modes. This is the Streamable HTTP rule for a
+server that has no event stream on `GET`.
+
+## How api-rs checks a request
+
+api-rs refuses the request unless each of these checks passes:
+
+1. The request has exactly 1 `x-goog-iap-jwt-assertion` header.
+2. The signature is ES256, made with a key that Google publishes at
+   `https://www.gstatic.com/iap/verify/public_key-jwk`.
+3. The issuer is `https://cloud.google.com/iap`.
+4. The audience is equal to `apiRs.mcpIapAudience`. An assertion that IAP made
+   for a different backend is refused.
+5. The assertion is not expired, is not from the future, and has a life of
+   660 seconds or less.
+6. The assertion names a Google account (`sub` starts with
+   `accounts.google.com:`) and has an `email` and a Workspace domain (`hd`).
+7. The Workspace domain and the domain of the email address are in
+   `console.ssoEmailDomains`.
+
+Then api-rs finds the Console user:
+
+1. A known account (same `sub`) is the same user, also after its email address
+   changes.
+2. A new account with the email address of a Console user is linked to that
+   user. The user keeps its principal, roles and sessions.
+3. A new account with a new email address gets a new user (active, not an
+   admin) and a principal with the default roles.
+4. A new account with the email address of a user that is linked to a different
+   account is refused. An operator must resolve this in the Console.
+5. A disabled user is refused.
+
+api-rs keeps the result for 60 seconds for each account. After a user is
+disabled in the Console, `/mcp` stops for that user in 60 seconds or less.
+
+api-rs makes these checks on each host, also for a request that comes from
+inside the cluster. A caller that goes around IAP gets 401.
+
+| Result | Status |
+| --- | --- |
+| No header, more than 1 header, or a header that fails checks 2 to 6 | 401, with no `WWW-Authenticate` header |
+| Domain not allowed, address linked to a different account, disabled user | 403 |
+| Google's keys are not available, or the Console database is not available | 503 |
+
+api-rs fetches Google's keys again each hour. If a fetch fails, api-rs uses
+the last keys for a maximum of 24 hours after it fetched them. After that it
+refuses each request until a fetch succeeds.
+
+## Configure
+
+:::warning
+A new MCP user gets the default roles of the deployment. Read **System
+Settings** in the Console before you turn this mode on. Each person that IAP
+lets through gets the credentials of those roles.
+:::
+
+1. Publish `/mcp` through a Google Cloud load balancer, and turn IAP on for the
+   backend service that sends `/mcp` to api-rs.
+2. Give the IAM role `roles/iap.httpsResourceAccessor` on that backend service
+   only to the people who can use the MCP server.
+3. Get the audience of that backend service:
+   `/projects/<project number>/global/backendServices/<backend service id>`.
+4. Make sure that api-rs can connect to `https://www.gstatic.com`. At startup,
+   api-rs fetches the keys and writes 1 log line: `loaded the IAP signing keys`,
+   or `could not load the IAP signing keys at startup`. Until a fetch works,
+   `/mcp` answers 503.
+5. Set the Helm values:
+
+```yaml
+console:
+  ssoEmailDomains:
+    - example.com
+apiRs:
+  mcpAuth: iap
+  mcpIapAudience: /projects/123456789/global/backendServices/987654321
+```
+
+The chart refuses to render, and api-rs refuses to start, when:
+
+- `apiRs.mcpAuth` is `iap` and `apiRs.mcpIapAudience` is empty.
+- `apiRs.mcpAuth` is `iap` and `console.ssoEmailDomains` is empty.
+- `apiRs.mcpIapAudience` is set and `apiRs.mcpAuth` is not `iap`. This prevents
+  a silent return to the bearer token when the mode setting is lost.
+- `CENTAUR_MCP_AUTH` has a value other than `oauth` or `iap`.
+
+An MCP client must send a credential that IAP accepts, for example a Google ID
+token in the `Authorization` header. A client that can only do the MCP OAuth
+flow cannot connect in this mode.
+
+## Log lines for alerts
+
+api-rs writes these 2 log lines. Their text does not change, so an alert can
+match it.
+
+| Log line | Level | Meaning |
+| --- | --- | --- |
+| `refused an MCP request in IAP mode` | warn | api-rs refused a request. The field `reason` gives the cause. Behind IAP no refusal is expected: 1 line can mean that a caller went around IAP, or that the audience setting is wrong. |
+| `created a Console user from an IAP sign-in` | info | A first call created a Console user. The fields `email` and `subject` identify the account. |
+
+The fields `email` and `subject` are in a refusal line only when the signature
+of the assertion was correct. api-rs never writes a part of the assertion.
+
+Values of `reason`: `no_assertion`, `repeated_assertion`, `malformed`,
+`algorithm`, `unknown_key`, `signature`, `issuer`, `audience`, `lifetime`,
+`identity`, `keys_unavailable`, `domain`, `subject_conflict`, `disabled`,
+`email`, `unavailable`.
+
+## Stop access
+
+- **One person:** remove the IAM grant of the person, or disable the user in
+  the Console.
+- **All persons:** remove the route to `/mcp`, or set `apiRs.mcpEnabled: false`.

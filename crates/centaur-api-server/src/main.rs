@@ -1,8 +1,10 @@
 mod activity_summary;
 mod args;
 
+use std::sync::Arc;
+
 use centaur_api_server::{
-    ApiAuthConfig, AppState, SchemaStartup, build_router_with_app_state,
+    ApiAuthConfig, AppState, McpAuthConfig, McpIapAuth, SchemaStartup, build_router_with_app_state,
     partition_slack_external_team_ids, spawn_scheduled_task_scheduler,
     spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
@@ -40,7 +42,13 @@ async fn async_main() -> Result<(), ServerError> {
     }
 
     let args = Args::parse();
-    info!(enabled = centaur_api_server::mcp_enabled(), "MCP endpoint");
+    // A wrong or half-set MCP sign-in mode is a startup error, not a guess.
+    let mcp_auth = McpAuthConfig::from_env().map_err(ServerError::UnsupportedConfig)?;
+    info!(
+        enabled = centaur_api_server::mcp_enabled(),
+        auth = mcp_auth.mode(),
+        "MCP endpoint"
+    );
     let api_auth = ApiAuthConfig::from_env()?;
     let console_session = args.console_session_config()?;
     let listener = TcpListener::bind(args.server.bind_addr).await?;
@@ -53,7 +61,26 @@ async fn async_main() -> Result<(), ServerError> {
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }
-    if let Some(pool) = args.console_write_db() {
+    let console_write_db = args.console_write_db();
+    if let McpAuthConfig::Iap(config) = mcp_auth {
+        // IAP mode maps a Google account to a Console user on each sign-in.
+        if console_write_db.is_none() {
+            return Err(ServerError::UnsupportedConfig(
+                "CENTAUR_MCP_AUTH=iap requires the Console database: \
+                 set IRON_CONTROL_DATABASE_URL"
+                    .to_owned(),
+            ));
+        }
+        let iap = Arc::new(McpIapAuth::new(config).map_err(ServerError::UnsupportedConfig)?);
+        // Not a startup condition: Google's key server can be down for a
+        // moment. The log line shows a closed egress path at once.
+        tokio::spawn({
+            let iap = iap.clone();
+            async move { iap.load_keys().await }
+        });
+        app_state = app_state.with_mcp_iap(iap);
+    }
+    if let Some(pool) = console_write_db {
         app_state = app_state.with_console_write_db(pool);
     }
     if let Some(config) = console_session {

@@ -41,8 +41,12 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
 }
 
 /// Server-rendered pages and other top-level routes (absolute paths).
-pub(crate) fn pages(router: Router<AppState>) -> Router<AppState> {
-    router
+///
+/// `mcp_oauth` is false when `/mcp` takes its identity from Google IAP. Then
+/// no MCP token exists, and the pages that issue one are not mounted: they
+/// answer 404.
+pub(crate) fn pages(router: Router<AppState>, mcp_oauth: bool) -> Router<AppState> {
+    let router = router
         .route(
             "/auth/{provider}/start",
             axum::routing::get(sso::start).fallback(not_found_for_method),
@@ -50,7 +54,11 @@ pub(crate) fn pages(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/auth/{provider}/callback",
             axum::routing::get(sso::callback).fallback(not_found_for_method),
-        )
+        );
+    if !mcp_oauth {
+        return router;
+    }
+    router
         .route(
             "/.well-known/oauth-authorization-server",
             axum::routing::get(mcp_oauth::metadata).fallback(not_found_for_method),
@@ -82,6 +90,12 @@ async fn not_found_for_method() -> Response {
 /// The configured SSO providers, in Console's display order.
 pub(crate) fn providers() -> Vec<&'static str> {
     sso::providers()
+}
+
+/// The email domains a sign-in may have, as the SSO sign-in reads them. The
+/// `/mcp` IAP mode uses the same list, so the two cannot drift.
+pub(crate) fn sso_email_domains() -> Vec<String> {
+    sso::email_domains()
 }
 
 /// The Console session config. The Console router is mounted only when this is

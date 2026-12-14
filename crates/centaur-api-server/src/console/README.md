@@ -58,7 +58,7 @@ guard as on the public host.
 | Sandbox API | `/api/v1/sandbox/*` | `sandbox.*` capability from the single sandbox token | yes | yes |
 | api-rs session, sandbox, Slack, workflow, scheduled-task, admin, and webhook routes | `/api/session/*`, `/api/sandboxes/*`, `/api/slack/*`, `/api/workflows/*`, `/api/scheduled-tasks/*`, `/api/admin/*`, `/api/webhooks/*` | the capability each route declares | 404 | yes |
 | Health and metrics | `/healthz`, `/readyz`, `/metrics` | none | 404 | yes |
-| MCP server and protected-resource metadata | `/mcp`, `/.well-known/oauth-protected-resource[/mcp]` | MCP auth | 404 | yes |
+| MCP server and protected-resource metadata | `/mcp`, `/.well-known/oauth-protected-resource[/mcp]` | MCP auth: the Console-issued bearer, or Google IAP's signed header with `CENTAUR_MCP_AUTH=iap` | 404 | yes; with `CENTAUR_MCP_AUTH=iap` the metadata is 404 |
 | API-client token issuance | `/oauth/token` | API client | 404 | yes |
 
 Consequences worth keeping:
@@ -77,6 +77,13 @@ reason.
 - When the Console layer is disabled (no `CONSOLE_SESSION_SECRET`), no host
 middleware is mounted and the listener serves exactly the api-rs routes it did
 before the port.
+- With `CENTAUR_MCP_AUTH=iap`, `/mcp` takes the caller from the header that
+Google Cloud IAP signs (`x-goog-iap-jwt-assertion`) and reads no bearer. The
+check runs on every host, so an in-cluster caller that did not go through IAP
+gets 401. No MCP token exists in that mode: `/mcp/oauth/*`,
+`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`
+and `/.well-known/oauth-protected-resource[/mcp]` are not mounted and answer
+404. See `src/mcp/auth.rs` and the docs page "MCP behind Google IAP".
 
 ## Authorization
 
