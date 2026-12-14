@@ -54,6 +54,23 @@ pub(crate) async fn mcp_protected_resource_metadata(headers: HeaderMap) -> Json<
     }))
 }
 
+/// The protected-resource metadata of the IAP mode. It is mounted only when
+/// the deployment selected it (`CENTAUR_MCP_IAP_RESOURCE_METADATA`), and it
+/// names Google, not the Console, as the authorization server.
+pub(crate) async fn mcp_iap_protected_resource_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let resource = mcp_resource_url(&headers);
+    match state
+        .mcp_iap()
+        .and_then(|iap| iap.protected_resource_metadata(&resource))
+    {
+        Some(metadata) => Json(metadata).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct McpJsonRpcRequest {
     jsonrpc: Option<String>,

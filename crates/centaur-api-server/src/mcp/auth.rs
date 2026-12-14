@@ -25,6 +25,13 @@
 //!   rule.
 //!
 //! An `hd` that is present must be an allowed domain with each rule.
+//!
+//! `CENTAUR_MCP_IAP_RESOURCE_METADATA=google` makes api-rs serve the
+//! protected-resource metadata of `/mcp` (RFC 9728) in IAP mode. The metadata
+//! names Google as the authorization server, so an MCP client that has an OAuth
+//! client of its own can sign in to Google and send the access token. The
+//! metadata holds no secret and gives no access: IAP and the checks above
+//! decide on each request.
 
 use std::{
     collections::HashMap,
@@ -59,6 +66,7 @@ use crate::routes::AppState;
 const MCP_AUTH_ENV: &str = "CENTAUR_MCP_AUTH";
 const MCP_IAP_AUDIENCE_ENV: &str = "CENTAUR_MCP_IAP_AUDIENCE";
 const MCP_IAP_HOSTED_DOMAIN_ENV: &str = "CENTAUR_MCP_IAP_HOSTED_DOMAIN";
+const MCP_IAP_RESOURCE_METADATA_ENV: &str = "CENTAUR_MCP_IAP_RESOURCE_METADATA";
 const EMAIL_DOMAINS_ENV: &str = "CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS";
 
 /// The `user_identities.provider` of an identity IAP signed in. It is not the
@@ -74,6 +82,12 @@ const IDENTITY_MAX_AGE: Duration = Duration::from_secs(60);
 const IDENTITY_CACHE_LIMIT: usize = 4096;
 /// Time limit of one request for Google's IAP keys.
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The issuer of Google's OAuth 2.0 authorization server.
+const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+/// The scopes of an access token that IAP accepts: IAP reads the account and
+/// its email address from the token.
+const GOOGLE_SCOPES: [&str; 2] = ["openid", "email"];
 
 /// The log line of every request refused in IAP mode. Alerts match this text:
 /// behind IAP no refusal is expected, so one line means that a caller got
@@ -98,6 +112,7 @@ pub struct McpIapConfig {
     audience: String,
     email_domains: Vec<String>,
     hosted_domain: HostedDomainRule,
+    resource_metadata: ResourceMetadata,
 }
 
 impl McpIapConfig {
@@ -105,6 +120,33 @@ impl McpIapConfig {
     /// `CENTAUR_MCP_IAP_HOSTED_DOMAIN` spells it.
     pub fn hosted_domain_rule(&self) -> &'static str {
         self.hosted_domain.name()
+    }
+
+    /// The protected-resource metadata that api-rs serves, as
+    /// `CENTAUR_MCP_IAP_RESOURCE_METADATA` spells it.
+    pub fn resource_metadata(&self) -> &'static str {
+        self.resource_metadata.name()
+    }
+}
+
+/// The protected-resource metadata of `/mcp` in IAP mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceMetadata {
+    /// Not served: the metadata paths answer 404.
+    None,
+    /// Served, with Google as the authorization server. An MCP client that
+    /// follows it signs in to Google with its own OAuth client and sends the
+    /// access token. IAP accepts that token only from a client in its
+    /// programmatic access list.
+    Google,
+}
+
+impl ResourceMetadata {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Google => "google",
+        }
     }
 }
 
@@ -134,14 +176,15 @@ impl HostedDomainRule {
 
 impl McpAuthConfig {
     /// Reads `CENTAUR_MCP_AUTH`, `CENTAUR_MCP_IAP_AUDIENCE`,
-    /// `CENTAUR_MCP_IAP_HOSTED_DOMAIN` and `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`.
-    /// An error is a startup error: a wrong or half-set configuration must not
-    /// select a mode by accident.
+    /// `CENTAUR_MCP_IAP_HOSTED_DOMAIN`, `CENTAUR_MCP_IAP_RESOURCE_METADATA` and
+    /// `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`. An error is a startup error: a
+    /// wrong or half-set configuration must not select a mode by accident.
     pub fn from_env() -> Result<Self, String> {
         Self::from_settings(
             env_setting(MCP_AUTH_ENV)?.as_deref(),
             env_setting(MCP_IAP_AUDIENCE_ENV)?.as_deref(),
             env_setting(MCP_IAP_HOSTED_DOMAIN_ENV)?.as_deref(),
+            env_setting(MCP_IAP_RESOURCE_METADATA_ENV)?.as_deref(),
             crate::console::areas::auth_pages::sso_email_domains(),
         )
     }
@@ -150,10 +193,14 @@ impl McpAuthConfig {
         mode: Option<&str>,
         audience: Option<&str>,
         hosted_domain: Option<&str>,
+        resource_metadata: Option<&str>,
         email_domains: Vec<String>,
     ) -> Result<Self, String> {
         let audience = audience.map(str::trim).filter(|value| !value.is_empty());
         let hosted_domain = hosted_domain
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let resource_metadata = resource_metadata
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
         let iap = match mode
@@ -176,10 +223,15 @@ impl McpAuthConfig {
                     "{MCP_IAP_AUDIENCE_ENV} is set, but {MCP_AUTH_ENV} is not 'iap'"
                 ));
             }
-            // The same for the other setting of the IAP mode.
+            // The same for the other settings of the IAP mode.
             if hosted_domain.is_some() {
                 return Err(format!(
                     "{MCP_IAP_HOSTED_DOMAIN_ENV} is set, but {MCP_AUTH_ENV} is not 'iap'"
+                ));
+            }
+            if resource_metadata.is_some() {
+                return Err(format!(
+                    "{MCP_IAP_RESOURCE_METADATA_ENV} is set, but {MCP_AUTH_ENV} is not 'iap'"
                 ));
             }
             return Ok(Self::OAuth);
@@ -195,6 +247,27 @@ impl McpAuthConfig {
                 ));
             }
         };
+        let resource_metadata = match resource_metadata.as_deref() {
+            None | Some("none") => ResourceMetadata::None,
+            Some("google") => ResourceMetadata::Google,
+            Some(other) => {
+                return Err(format!(
+                    "{MCP_IAP_RESOURCE_METADATA_ENV} must be 'none' or 'google'; got '{other}'"
+                ));
+            }
+        };
+        // A client that follows the metadata sends an OAuth access token, and
+        // IAP signs no hosted domain for that token. With the default rule
+        // each such client would sign in and then be refused.
+        if resource_metadata == ResourceMetadata::Google
+            && hosted_domain != HostedDomainRule::Optional
+        {
+            return Err(format!(
+                "{MCP_IAP_RESOURCE_METADATA_ENV}=google requires \
+                 {MCP_IAP_HOSTED_DOMAIN_ENV}=optional: a client that follows the metadata \
+                 sends an OAuth access token, and IAP signs no hosted domain for it"
+            ));
+        }
         let Some(audience) = audience else {
             return Err(format!(
                 "{MCP_AUTH_ENV}=iap requires {MCP_IAP_AUDIENCE_ENV} \
@@ -222,6 +295,7 @@ impl McpAuthConfig {
             audience: audience.to_owned(),
             email_domains,
             hosted_domain,
+            resource_metadata,
         }))
     }
 
@@ -253,6 +327,7 @@ pub struct McpIapAuth {
     verifier: IapVerifier,
     email_domains: Vec<String>,
     hosted_domain: HostedDomainRule,
+    resource_metadata: ResourceMetadata,
     identities: Mutex<HashMap<String, ResolvedIdentity>>,
 }
 
@@ -270,6 +345,7 @@ impl std::fmt::Debug for McpIapAuth {
             .field("verifier", &self.verifier)
             .field("email_domains", &self.email_domains)
             .field("hosted_domain", &self.hosted_domain)
+            .field("resource_metadata", &self.resource_metadata)
             .finish_non_exhaustive()
     }
 }
@@ -290,7 +366,32 @@ impl McpIapAuth {
             verifier: IapVerifier::new(config.audience, jwks_url, http),
             email_domains: config.email_domains,
             hosted_domain: config.hosted_domain,
+            resource_metadata: config.resource_metadata,
             identities: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether this deployment serves protected-resource metadata in IAP mode.
+    pub(crate) fn serves_resource_metadata(&self) -> bool {
+        self.resource_metadata != ResourceMetadata::None
+    }
+
+    /// The protected-resource metadata (RFC 9728) of the `/mcp` endpoint at
+    /// the public URL `resource`, or `None` when this deployment serves none.
+    ///
+    /// The metadata is public and gives no access. It tells an MCP client
+    /// where a person signs in (Google) and which scopes to ask for. The
+    /// client needs an OAuth client of its own, because Google registers no
+    /// client on request.
+    pub(crate) fn protected_resource_metadata(&self, resource: &str) -> Option<serde_json::Value> {
+        match self.resource_metadata {
+            ResourceMetadata::None => None,
+            ResourceMetadata::Google => Some(json!({
+                "resource": resource,
+                "authorization_servers": [GOOGLE_ISSUER],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": GOOGLE_SCOPES,
+            })),
         }
     }
 
@@ -660,8 +761,23 @@ mod tests {
 
     /// `hosted_domain` is the value of `CENTAUR_MCP_IAP_HOSTED_DOMAIN`.
     fn iap_config(hosted_domain: Option<&str>) -> McpIapConfig {
-        match McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), hosted_domain, domains())
-            .unwrap()
+        iap_config_with(hosted_domain, None)
+    }
+
+    /// The arguments are the values of `CENTAUR_MCP_IAP_HOSTED_DOMAIN` and
+    /// `CENTAUR_MCP_IAP_RESOURCE_METADATA`.
+    fn iap_config_with(
+        hosted_domain: Option<&str>,
+        resource_metadata: Option<&str>,
+    ) -> McpIapConfig {
+        match McpAuthConfig::from_settings(
+            Some("iap"),
+            Some(AUDIENCE),
+            hosted_domain,
+            resource_metadata,
+            domains(),
+        )
+        .unwrap()
         {
             McpAuthConfig::Iap(config) => config,
             McpAuthConfig::OAuth => unreachable!("the mode is iap"),
@@ -687,13 +803,14 @@ mod tests {
 
         /// `rule` is the value of `CENTAUR_MCP_IAP_HOSTED_DOMAIN`.
         async fn with_hosted_domain_rule(state: AppState, rule: Option<&str>) -> Self {
+            Self::with_config(state, iap_config(rule)).await
+        }
+
+        async fn with_config(state: AppState, config: McpIapConfig) -> Self {
             let signer = Signer::new("k1");
             let keys = key_server(vec![signer.jwk()]).await;
-            let auth = McpIapAuth::with_key_source(
-                iap_config(rule),
-                keys.url.clone(),
-                reqwest::Client::new(),
-            );
+            let auth =
+                McpIapAuth::with_key_source(config, keys.url.clone(), reqwest::Client::new());
             let state = state.with_mcp_iap(auth);
             Self {
                 app: build_router_with_app_state(state.clone()),
@@ -786,11 +903,11 @@ mod tests {
     #[test]
     fn the_default_mode_is_oauth() {
         assert_eq!(
-            McpAuthConfig::from_settings(None, None, None, Vec::new()).unwrap(),
+            McpAuthConfig::from_settings(None, None, None, None, Vec::new()).unwrap(),
             McpAuthConfig::OAuth
         );
         assert_eq!(
-            McpAuthConfig::from_settings(Some("oauth"), None, None, domains()).unwrap(),
+            McpAuthConfig::from_settings(Some("oauth"), None, None, None, domains()).unwrap(),
             McpAuthConfig::OAuth
         );
         assert_eq!(McpAuthConfig::OAuth.mode(), "oauth");
@@ -799,7 +916,8 @@ mod tests {
     #[test]
     fn iap_mode_needs_an_audience_and_a_domain_list() {
         let config =
-            McpAuthConfig::from_settings(Some(" IAP "), Some(AUDIENCE), None, domains()).unwrap();
+            McpAuthConfig::from_settings(Some(" IAP "), Some(AUDIENCE), None, None, domains())
+                .unwrap();
         assert_eq!(config.mode(), "iap");
         assert_eq!(
             config,
@@ -807,12 +925,13 @@ mod tests {
                 audience: AUDIENCE.to_owned(),
                 email_domains: domains(),
                 hosted_domain: HostedDomainRule::Required,
+                resource_metadata: ResourceMetadata::None,
             })
         );
 
         for audience in [None, Some(""), Some("  ")] {
-            let error =
-                McpAuthConfig::from_settings(Some("iap"), audience, None, domains()).unwrap_err();
+            let error = McpAuthConfig::from_settings(Some("iap"), audience, None, None, domains())
+                .unwrap_err();
             assert!(error.contains("CENTAUR_MCP_IAP_AUDIENCE"), "{error}");
         }
         // A client id or a URL is not the audience IAP signs for.
@@ -820,13 +939,15 @@ mod tests {
             "1234.apps.googleusercontent.com",
             "https://mcp.example.test/mcp",
         ] {
-            let error = McpAuthConfig::from_settings(Some("iap"), Some(audience), None, domains())
-                .unwrap_err();
+            let error =
+                McpAuthConfig::from_settings(Some("iap"), Some(audience), None, None, domains())
+                    .unwrap_err();
             assert!(error.contains("backendServices"), "{error}");
         }
         for empty in [Vec::new(), vec![String::new(), "  ".to_owned()]] {
             let error =
-                McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), None, empty).unwrap_err();
+                McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), None, None, empty)
+                    .unwrap_err();
             assert!(
                 error.contains("CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS"),
                 "{error}"
@@ -837,15 +958,16 @@ mod tests {
     #[test]
     fn a_wrong_or_half_set_mode_is_a_startup_error() {
         for mode in ["", "  ", "IAP-only", "true", "bearer"] {
-            let error = McpAuthConfig::from_settings(Some(mode), Some(AUDIENCE), None, domains())
-                .unwrap_err();
+            let error =
+                McpAuthConfig::from_settings(Some(mode), Some(AUDIENCE), None, None, domains())
+                    .unwrap_err();
             assert!(error.contains("CENTAUR_MCP_AUTH"), "{mode:?}: {error}");
         }
         // The mode setting was lost, the audience stayed: do not go back to the
         // bearer without a sign.
         for mode in [None, Some("oauth")] {
-            let error =
-                McpAuthConfig::from_settings(mode, Some(AUDIENCE), None, domains()).unwrap_err();
+            let error = McpAuthConfig::from_settings(mode, Some(AUDIENCE), None, None, domains())
+                .unwrap_err();
             assert!(error.contains("is not 'iap'"), "{mode:?}: {error}");
         }
     }
@@ -853,7 +975,7 @@ mod tests {
     #[test]
     fn the_hosted_domain_rule_is_required_unless_it_is_set_to_optional() {
         let rule = |value: Option<&str>| {
-            McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), value, domains()).map(
+            McpAuthConfig::from_settings(Some("iap"), Some(AUDIENCE), value, None, domains()).map(
                 |config| match config {
                     McpAuthConfig::Iap(config) => config.hosted_domain,
                     McpAuthConfig::OAuth => unreachable!("the mode is iap"),
@@ -882,15 +1004,15 @@ mod tests {
         }
         // The rule is a setting of the IAP mode only.
         for mode in [None, Some("oauth")] {
-            let error =
-                McpAuthConfig::from_settings(mode, None, Some("optional"), domains()).unwrap_err();
+            let error = McpAuthConfig::from_settings(mode, None, Some("optional"), None, domains())
+                .unwrap_err();
             assert!(
                 error.contains("CENTAUR_MCP_IAP_HOSTED_DOMAIN") && error.contains("is not 'iap'"),
                 "{mode:?}: {error}"
             );
             // A blank value is a setting that is not set.
             assert_eq!(
-                McpAuthConfig::from_settings(mode, None, Some("  "), domains()).unwrap(),
+                McpAuthConfig::from_settings(mode, None, Some("  "), None, domains()).unwrap(),
                 McpAuthConfig::OAuth
             );
         }
@@ -898,6 +1020,78 @@ mod tests {
         assert_eq!(
             iap_config(Some("optional")).hosted_domain_rule(),
             "optional"
+        );
+    }
+
+    #[test]
+    fn the_resource_metadata_is_not_served_unless_it_is_set_to_google() {
+        let metadata = |hosted_domain: Option<&str>, value: Option<&str>| {
+            McpAuthConfig::from_settings(
+                Some("iap"),
+                Some(AUDIENCE),
+                hosted_domain,
+                value,
+                domains(),
+            )
+            .map(|config| match config {
+                McpAuthConfig::Iap(config) => config.resource_metadata,
+                McpAuthConfig::OAuth => unreachable!("the mode is iap"),
+            })
+        };
+        for value in [None, Some(""), Some("  "), Some("none"), Some(" None ")] {
+            for hosted_domain in [None, Some("optional")] {
+                assert_eq!(
+                    metadata(hosted_domain, value),
+                    Ok(ResourceMetadata::None),
+                    "{value:?}"
+                );
+            }
+        }
+        for value in [Some("google"), Some(" Google ")] {
+            assert_eq!(
+                metadata(Some("optional"), value),
+                Ok(ResourceMetadata::Google),
+                "{value:?}"
+            );
+        }
+        // A value that is not one of the 2 names selects nothing.
+        for value in [
+            "true",
+            "on",
+            "https://accounts.google.com",
+            "console",
+            "google,none",
+        ] {
+            let error = metadata(Some("optional"), Some(value)).unwrap_err();
+            assert!(
+                error.contains("CENTAUR_MCP_IAP_RESOURCE_METADATA"),
+                "{value:?}: {error}"
+            );
+        }
+        // The metadata leads a client to send an access token, which has no
+        // hosted domain: the default rule would refuse each such client.
+        for hosted_domain in [None, Some("required")] {
+            let error = metadata(hosted_domain, Some("google")).unwrap_err();
+            assert!(
+                error.contains("CENTAUR_MCP_IAP_RESOURCE_METADATA")
+                    && error.contains("CENTAUR_MCP_IAP_HOSTED_DOMAIN=optional"),
+                "{hosted_domain:?}: {error}"
+            );
+        }
+        // The metadata is a setting of the IAP mode only.
+        for mode in [None, Some("oauth")] {
+            let error = McpAuthConfig::from_settings(mode, None, None, Some("google"), domains())
+                .unwrap_err();
+            assert!(
+                error.contains("CENTAUR_MCP_IAP_RESOURCE_METADATA")
+                    && error.contains("is not 'iap'"),
+                "{mode:?}: {error}"
+            );
+        }
+        assert_eq!(iap_config(None).resource_metadata(), "none");
+        assert_eq!(
+            iap_config_with(Some("optional"), Some("google")).resource_metadata(),
+            "google"
         );
     }
 
@@ -1144,6 +1338,55 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
+    }
+
+    // The handler reads the env on every request, so the env lock must cover
+    // the call.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn iap_mode_serves_the_selected_resource_metadata_and_nothing_else() {
+        let _lock = MCP_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = EnvGuard::set(&[("CENTAUR_MCP_PUBLIC_URL", "https://mcp.example.test/mcp")]);
+        let harness = Harness::with_config(
+            AppState::unready(ApiAuthConfig::testing("test-secret")),
+            iap_config_with(Some("optional"), Some("google")),
+        )
+        .await;
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ] {
+            let response = harness.get(path).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            // The document names Google and the scopes of a token that IAP
+            // accepts. It names no part of the Console.
+            assert_eq!(
+                body_json(response).await,
+                json!({
+                    "resource": "https://mcp.example.test/mcp",
+                    "authorization_servers": ["https://accounts.google.com"],
+                    "bearer_methods_supported": ["header"],
+                    "scopes_supported": ["openid", "email"],
+                }),
+                "{path}"
+            );
+        }
+        // The other paths of the bearer flow stay off, and `/mcp` still admits
+        // only an IAP assertion.
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/openid-configuration",
+            "/mcp/oauth/authorize",
+            "/mcp/oauth/token",
+            "/mcp/oauth/register",
+        ] {
+            assert_eq!(
+                harness.get(path).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        assert_refused(&harness.ping(&[]).await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
