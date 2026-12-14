@@ -27,7 +27,7 @@ Use this mode when:
 | --- | --- | --- |
 | Proof of identity | A bearer token that the Console signs (HS256) | The header `x-goog-iap-jwt-assertion` that IAP signs (ES256) |
 | The MCP bearer token | Accepted | Not read. A request with a valid token and no IAP header gets 401. |
-| `/mcp/oauth/*` and the OAuth metadata paths | Served | 404 |
+| `/mcp/oauth/*` and the OAuth metadata paths | Served | 404. The 2 protected-resource paths answer 200 when `apiRs.mcpIapResourceMetadata` is `google`. |
 | Who can call | A person who can sign in to the Console | A person that IAP lets through, with an account in `console.ssoEmailDomains` |
 | First call of a new person | The Console sign-in creates the user | api-rs creates the user: active, never an admin |
 
@@ -122,7 +122,62 @@ true.
    `roles/iap.httpsResourceAccessor` on the backend service.
 
 At startup, api-rs writes the rule in 1 log line: `MCP IAP mode`, with the
-field `hosted_domain`.
+fields `hosted_domain` and `resource_metadata`.
+
+## Let an MCP client find the sign-in service
+
+By default, api-rs serves no OAuth metadata in IAP mode. An MCP client that
+does the standard OAuth discovery then finds no sign-in service.
+
+With `apiRs.mcpIapResourceMetadata: google`, api-rs serves the
+protected-resource metadata of `/mcp`
+([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)) at these 2 paths:
+
+- `/.well-known/oauth-protected-resource`
+- `/.well-known/oauth-protected-resource/mcp`
+
+The document names Google as the authorization server:
+
+```json
+{
+  "resource": "https://mcp.example.com/mcp",
+  "authorization_servers": ["https://accounts.google.com"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["openid", "email"]
+}
+```
+
+An MCP client that reads the document sends the person to Google, gets an
+access token, and sends that token to `/mcp`. IAP accepts the token and signs
+the assertion that api-rs checks. No part of this sign-in goes through api-rs
+or the Console. The document holds no secret and gives no access.
+
+To use the document:
+
+1. Set `apiRs.mcpIapHostedDomain: optional`, and keep the 2 conditions of
+   [Assertions with no Workspace domain](#assertions-with-no-workspace-domain)
+   true. The chart does not render, and api-rs does not start, with `google`
+   and a different rule.
+2. Set `apiRs.mcpPublicUrl` to the public URL of `/mcp`. The `resource` in the
+   document must be equal to the URL that the client connects to.
+3. Publish the 2 paths, for the method `GET`, through a route that has no IAP.
+   A client reads the document before it has a credential. Publish no other
+   path of api-rs through that route.
+4. Make an OAuth client of the type **Desktop app** with the user type
+   **Internal**. Add its client ID to the programmatic access list of the IAP
+   settings of the backend service.
+5. Give the client ID and the client secret to each MCP client. Google does
+   not register a client on request, so a client with no OAuth client of its
+   own cannot sign in.
+
+Example for Claude Code:
+
+```bash
+claude mcp add --transport http --client-id <client ID> --client-secret <server name> https://mcp.example.com/mcp
+```
+
+The client secret of a Desktop app client is not the credential of a person.
+A person must sign in to Google, and IAP must let that person through.
 
 ## Configure
 
@@ -162,13 +217,17 @@ The chart refuses to render, and api-rs refuses to start, when:
 - `CENTAUR_MCP_AUTH` has a value other than `oauth` or `iap`.
 - `apiRs.mcpIapHostedDomain` is set and `apiRs.mcpAuth` is not `iap`.
 - `apiRs.mcpIapHostedDomain` has a value other than `required` or `optional`.
+- `apiRs.mcpIapResourceMetadata` is set and `apiRs.mcpAuth` is not `iap`.
+- `apiRs.mcpIapResourceMetadata` has a value other than `none` or `google`.
+- `apiRs.mcpIapResourceMetadata` is `google` and `apiRs.mcpIapHostedDomain` is
+  not `optional`.
 
 An MCP client must send a credential that IAP accepts in the `Authorization`
 header: a Google ID token, or an OAuth access token (see
 [Assertions with no Workspace domain](#assertions-with-no-workspace-domain)).
-api-rs serves no OAuth metadata in this mode. A client that finds its sign-in
-service through the MCP OAuth discovery cannot connect, unless the deployment
-serves that metadata by other means.
+A client that finds its sign-in service through the MCP OAuth discovery needs
+the document of
+[Let an MCP client find the sign-in service](#let-an-mcp-client-find-the-sign-in-service).
 
 ## Log lines for alerts
 
