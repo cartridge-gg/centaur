@@ -199,6 +199,7 @@ pub struct SessionRuntime {
     hands_tokens: bool,
     /// The deployment's custom system prompt for `nanocode` turns. Without
     /// it, the brain applies only its built-in prompt.
+    brain_prompt: Option<Arc<str>>,
     system_prompts: Option<Arc<dyn SystemPromptSource>>,
     warm_pools: Option<WarmPools>,
     personas: Option<Arc<PersonaRegistry>>,
@@ -322,6 +323,11 @@ impl PersonaRegistry {
     ) -> Self {
         self.public_source_roots = public_source_roots.into_iter().collect();
         self
+    }
+
+    /// IDs discovered at startup, without exposing prompt contents.
+    pub fn persona_ids(&self) -> Vec<&str> {
+        self.personas.keys().map(String::as_str).collect()
     }
 
     fn default_persona_id(&self) -> Option<&str> {
@@ -823,6 +829,7 @@ impl SessionRuntime {
             brain: None,
             codemode_token_signer: None,
             hands_tokens: false,
+            brain_prompt: None,
             system_prompts: None,
             warm_pools: None,
             provider_failover: ProviderFailoverConfig::default(),
@@ -867,6 +874,12 @@ impl SessionRuntime {
     /// hand for the thread. Without it, turns cannot check out a hand.
     pub fn with_hands_tokens(mut self, mint: bool) -> Self {
         self.hands_tokens = mint;
+        self
+    }
+
+    /// Static instructions for new Brain threads, independent of Console.
+    pub fn with_brain_prompt(mut self, prompt: Option<String>) -> Self {
+        self.brain_prompt = prompt.map(Arc::from);
         self
     }
 
@@ -2923,10 +2936,19 @@ impl SessionRuntime {
         } else {
             self.brain_hands_token(thread_key, session, &request_id)
         };
+        let persona = if let Some(id) = session.persona_id.as_deref() {
+            let capabilities = self
+                .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
+                .await?;
+            self.resolve_stored_persona(Some(id), &capabilities)?
+        } else {
+            None
+        };
         let system_prompt = self
             .brain_system_prompt(
                 thread_key,
                 grant.as_ref().map(|(_, grant)| grant),
+                persona.as_ref().map(|p| p.prompt.as_str()),
                 resolved_bot
                     .as_ref()
                     .and_then(|(b, _)| b.system_prompt.as_deref()),
@@ -3017,44 +3039,48 @@ impl SessionRuntime {
         }
     }
 
-    /// The custom system prompt for one `nanocode` turn, or `None` when there
-    /// is no source and nothing is set. It is, separated by rules: the listed
-    /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
-    /// prompt, and for named bot sessions the bot's prompt.
+    /// The first turn pins these instructions. Only Console sections depend on its availability.
     async fn brain_system_prompt(
         &self,
         thread_key: &ThreadKey,
         grant: Option<&TurnGrant>,
+        persona_prompt: Option<&str>,
         bot_prompt: Option<&str>,
     ) -> Result<Option<String>, SessionRuntimeError> {
-        let Some(source) = self.system_prompts.as_ref() else {
-            return Ok(None);
+        let (skills, deployment_prompt) = if let Some(source) = self.system_prompts.as_ref() {
+            let deployment_prompt = match source.system_prompt().await {
+                Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
+                Err(error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_system_prompt_failed",
+                        thread_key = %thread_key,
+                        %error,
+                        "reading the custom system prompt failed; the turn runs without it"
+                    );
+                    None
+                }
+            };
+            let skills = match grant {
+                Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
+                None => None,
+            };
+            (skills, deployment_prompt)
+        } else {
+            (None, None)
         };
-        let deployment_prompt = match source.system_prompt().await {
-            Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
-            Err(error) => {
-                warn!(
-                    component = COMPONENT_SESSION_RUNTIME,
-                    event = "session_brain_system_prompt_failed",
-                    thread_key = %thread_key,
-                    %error,
-                    "reading the custom system prompt failed; the turn runs without it"
-                );
-                None
-            }
-        };
-        let bot_prompt = bot_prompt
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned);
-        let skills = match grant {
-            Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
-            None => None,
-        };
-        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
-            .into_iter()
-            .flatten()
-            .collect();
+        let parts: Vec<&str> = [
+            skills.as_deref(),
+            self.brain_prompt.as_deref(),
+            deployment_prompt.as_deref(),
+            persona_prompt,
+            bot_prompt,
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
         Ok((!parts.is_empty()).then(|| parts.join("\n\n---\n\n")))
     }
 
@@ -8965,6 +8991,41 @@ mod tests {
 
     /// A runtime whose store is a lazy pool: it never connects, so tests that
     /// exercise only brain paths work without Postgres.
+    #[tokio::test]
+    async fn nanocode_sends_file_and_only_selected_persona_without_console() {
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let key = nanocode_test_thread_key();
+        let mut session = nanocode_test_session(&key);
+        session.iron_control_principal = None;
+        let roles = ["first", "second"].map(|id| PersonaDefinition {
+            id: id.into(),
+            source_root: "/tools".into(),
+            source_path: format!("/tools/{id}"),
+            source_ref: None,
+            prompt_hash: id.into(),
+            prompt: format!("{id} instructions"),
+            models: BTreeMap::new(),
+            harness: None,
+        });
+        let runtime = nanocode_test_runtime(&brain)
+            .with_personas(PersonaRegistry::new(roles, None, vec!["/tools".into()]).unwrap())
+            .with_brain_prompt(Some("deployment".into()));
+        for role in [None, Some("second")] {
+            session.persona_id = role.map(str::to_owned);
+            runtime
+                .submit_brain_turn(&brain, &key, &session, nanocode_turn_input(None))
+                .await
+                .unwrap();
+        }
+        let turns = fake.recorded_turns();
+        assert_eq!(turns[0].body["system_prompt"], "deployment");
+        assert_eq!(
+            turns[1].body["system_prompt"],
+            "deployment\n\n---\n\nsecond instructions"
+        );
+    }
+
     fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
         let pool =
             sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
@@ -9421,13 +9482,16 @@ mod tests {
         };
         nanocode_test_runtime(&brain)
             .with_system_prompt_source(Some(Arc::new(BotPrompts)))
+            .with_brain_prompt(Some("File.".into()))
             .submit_brain_turn(&brain, &thread_key, &session, input)
             .await
             .expect("submit bot turn");
         let turns = fake_brain.recorded_turns();
         assert_eq!(
             turns[0].body.get("system_prompt"),
-            Some(&json!("Org rules.\n\n---\n\nYou are the EA bot."))
+            Some(&json!(
+                "File.\n\n---\n\nOrg rules.\n\n---\n\nYou are the EA bot."
+            ))
         );
         assert_eq!(
             turns[0].body["input_line"]["model"],

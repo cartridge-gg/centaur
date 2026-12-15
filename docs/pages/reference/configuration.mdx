@@ -14,6 +14,7 @@ Use these as the main extension points:
 | --- | --- |
 | `secretManager.existingSecretName` | Required runtime secrets such as database, Slack, sandbox signing, and 1Password credentials. |
 | `apiRs.extraEnv` | Rust API feature flags, telemetry exporter settings, and deployment-specific overrides. |
+| `CENTAUR_BRAIN_SYSTEM_PROMPT_FILE` | Optional API path to a nonempty UTF-8 file read at startup. New Brain threads pin Console skills, file instructions, Console instructions, the selected persona and named bot prompt in that order. Existing threads keep their pinned prompt. |
 | `apiRs.metrics.*` | Prometheus/VictoriaMetrics scrape metadata for the Rust API `/metrics` endpoint. |
 | `apiRs.nodeSelector`, `apiRs.affinity`, `apiRs.tolerations` | Controls scheduling for api-rs pods, including dedicated tainted node pools. |
 | `console.publicUrl` | Required. The Console origin users and MCP clients reach. api-rs serves the Console, so this also selects the Console host. |

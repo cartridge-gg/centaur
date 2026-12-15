@@ -301,6 +301,23 @@ impl Args {
         self.sandbox.iron_control.console_db().ok()
     }
 
+    pub(crate) fn brain_prompt(&self) -> Result<Option<String>, ServerError> {
+        let Some(path) = &self.sandbox.brain_system_prompt_file else {
+            return Ok(None);
+        };
+        let prompt = std::fs::read_to_string(path).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "cannot read CENTAUR_BRAIN_SYSTEM_PROMPT_FILE: {error}"
+            ))
+        })?;
+        if prompt.trim().is_empty() {
+            return Err(ServerError::UnsupportedConfig(
+                "CENTAUR_BRAIN_SYSTEM_PROMPT_FILE is empty".into(),
+            ));
+        }
+        Ok(Some(prompt))
+    }
+
     pub(crate) fn persona_registry(&self) -> Result<PersonaRegistry, ServerError> {
         self.sandbox.persona_registry()
     }
@@ -1350,6 +1367,9 @@ struct SandboxArgs {
     brain_url: Option<String>,
     #[arg(long = "centaur-default-persona", env = "CENTAUR_DEFAULT_PERSONA")]
     default_persona: Option<String>,
+    /// UTF-8 instructions read at startup for new Brain threads.
+    #[arg(long, env = "CENTAUR_BRAIN_SYSTEM_PROMPT_FILE")]
+    brain_system_prompt_file: Option<PathBuf>,
     #[arg(
         long = "session-sandbox-k8s-namespace",
         alias = "kubernetes-namespace",
