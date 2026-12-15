@@ -718,18 +718,26 @@ impl SandboxBackend for AgentSandboxBackend {
             container: Some(self.config.container_name.clone()),
             ..LogParams::default()
         };
+        let since = since
+            .map(jiff::Timestamp::try_from)
+            .transpose()
+            .map_err(|error| SandboxError::io_source("invalid log since time", error))?;
         if let Some(since) = since {
-            params.since_time = Some(
-                jiff::Timestamp::try_from(since)
-                    .map_err(|error| SandboxError::io_source("invalid log since time", error))?,
-            );
+            params.since_time = Some(since);
+            // `sinceTime` has one-second precision, so the kubelet also
+            // returns what was logged earlier in that second. Ask for each
+            // line's own time to drop those lines here.
+            params.timestamps = true;
         }
         let text = self
             .pods()
             .logs(id.as_str(), &params)
             .await
             .map_err(|err| map_kube_error("read sandbox pod logs", err))?;
-        Ok(text.lines().map(str::to_owned).collect())
+        Ok(match since {
+            Some(since) => timestamped_lines_since(&text, since),
+            None => text.lines().map(str::to_owned).collect(),
+        })
     }
 
     /// Report the pod IP a sandbox workload listens on. The sandbox NetworkPolicy
@@ -1008,6 +1016,29 @@ fn sandbox_attach_params(container_name: &str) -> AttachParams {
 /// An unset operating mode is the CRD default, `Running`.
 fn sandbox_suspended(sandbox: &crd::Sandbox) -> bool {
     sandbox.spec.operating_mode == Some(crd::SandboxOperatingMode::Suspended)
+}
+
+/// The lines of a timestamped pod log written at or after `since`, without
+/// their timestamps.
+///
+/// A turn can start in the same second in which the previous turn on the
+/// sandbox ended. Handing that turn's terminal line to orphaned-execution
+/// adoption would complete the new execution with the previous answer.
+/// A line without a readable timestamp is kept as it is.
+fn timestamped_lines_since(text: &str, since: jiff::Timestamp) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let stamped = line.split_once(' ').and_then(|(time, rest)| {
+                let time = time.parse::<jiff::Timestamp>().ok()?;
+                Some((time, rest))
+            });
+            match stamped {
+                Some((time, _)) if time < since => None,
+                Some((_, rest)) => Some(rest.to_owned()),
+                None => Some(line.to_owned()),
+            }
+        })
+        .collect()
 }
 
 fn sandbox_status_from_pod(suspended: bool, pod: Option<&Pod>) -> SandboxStatus {
@@ -2395,6 +2426,33 @@ mod tests {
         assert_eq!(
             security_context.fs_group_change_policy.as_deref(),
             Some("OnRootMismatch")
+        );
+    }
+
+    #[test]
+    fn recorded_output_drops_the_previous_turn_of_the_same_second() {
+        let since = "2026-12-15T19:33:55.2Z".parse().unwrap();
+        let text = concat!(
+            "2026-12-15T19:33:55.087927220Z {\"method\":\"turn/completed\",\"turn\":\"first\"}\n",
+            "2026-12-15T19:33:55.346333157Z {\"method\":\"turn/started\",\"turn\":\"second\"}\n",
+            "2026-12-15T19:37:07.611037101Z {\"method\":\"turn/completed\",\"turn\":\"second\"}\n",
+        );
+        assert_eq!(
+            timestamped_lines_since(text, since),
+            [
+                "{\"method\":\"turn/started\",\"turn\":\"second\"}",
+                "{\"method\":\"turn/completed\",\"turn\":\"second\"}",
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_output_keeps_the_exact_start_and_lines_without_a_time() {
+        let since = "2026-12-15T19:33:55Z".parse().unwrap();
+        let text = "2026-12-15T19:33:55Z at the start\nplain output line\n\n2026-12-15T19:33:56+00:00 a b  c";
+        assert_eq!(
+            timestamped_lines_since(text, since),
+            ["at the start", "plain output line", "", "a b  c"]
         );
     }
 
