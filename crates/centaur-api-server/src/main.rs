@@ -356,7 +356,14 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }))
         .with_session_principal_admission(args.session_principal_admission())
         .with_openai_session_title_generator_from_env();
-    runtime = runtime.with_personas(args.persona_registry()?);
+    let personas = args.persona_registry()?;
+    let prompt = args.brain_prompt()?;
+    info!(
+        persona_ids = ?personas.persona_ids(),
+        brain_prompt_bytes = prompt.as_ref().map_or(0, String::len),
+        "loaded Brain deployment instructions"
+    );
+    runtime = runtime.with_personas(personas).with_brain_prompt(prompt);
     if centaur_api_server::mcp_enabled() {
         let image = args.codemode_image();
         info!(image = %image, "MCP Code Mode sandboxes enabled");
