@@ -119,6 +119,11 @@ impl Projector {
         let event = &entry.body["event"];
         let kind = event["type"].as_str().unwrap_or_default();
         let payload = &event["payload"];
+        // A request can resume after a failed run. Only its durable result
+        // can close the client turn and release the render obligation.
+        if matches!(kind, "run.error" | "run.failed" | "run.completed") {
+            return;
+        }
         out.lines(running.turn.event(kind, payload, entry.created_at_ms));
         if !running.first_token
             && kind == "assistant.delta"
@@ -336,6 +341,37 @@ mod tests {
         let second = json!({"type": "running", "request_id": "exe_2"});
         let next = projector.project(&entry(6, "exe_2", 2_000, &second));
         assert_eq!(kinds(&next), ["session.execution_started", "turn/started"]);
+    }
+
+    #[test]
+    fn a_resumed_request_only_ends_on_its_durable_result() {
+        let mut projector = Projector::new("sess", "t");
+        projector.project(&entry(1, "a", 0, &json!({"type":"running"})));
+        for (seq, kind) in [(2, "run.error"), (3, "run.failed")] {
+            let attempt = agent(kind, json!({"message":"transient"}));
+            assert!(projector.project(&entry(seq, "a", 1, &attempt)).is_empty());
+        }
+        let delta = agent(
+            "assistant.delta",
+            json!({"item_id":"m","phase":"final_answer","text":"Done"}),
+        );
+        let streamed = projector.project(&entry(4, "a", 2, &delta));
+        assert!(
+            kinds(&streamed)
+                .iter()
+                .any(|kind| kind == "item/agentMessage/delta")
+        );
+        let completed = agent("run.completed", json!({}));
+        assert!(projector.project(&entry(5, "a", 3, &completed)).is_empty());
+        let result = json!({"type":"result","status":"completed","ok":{"message":"Done"}});
+        let end = projector.project(&entry(6, "a", 4, &result));
+        assert_eq!(
+            kinds(&end),
+            ["turn/completed", "session.execution_completed"]
+        );
+        let line: Value = serde_json::from_str(&end[0].data).unwrap();
+        assert_eq!(line["params"]["turn"]["status"], "completed");
+        assert!(end[1].terminal);
     }
 
     #[test]

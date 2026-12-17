@@ -612,7 +612,12 @@ impl ActivitySummaryArgs {
         if !self.enabled {
             return None;
         }
-        let Some(api_key) = clean_optional_value(env::var("OPENAI_API_KEY").ok().as_deref()) else {
+        let local = self.model == centaur_activity_summary::LOCAL_MODEL;
+        let api_key = if local {
+            String::new()
+        } else if let Some(key) = clean_optional_value(env::var("OPENAI_API_KEY").ok().as_deref()) {
+            key
+        } else {
             warn!(
                 "session activity summaries are enabled but no OpenAI credential is configured; \
                  set OPENAI_API_KEY in the api-rs environment"
@@ -631,7 +636,7 @@ impl ActivitySummaryArgs {
             model: self.model.clone(),
             reasoning_effort: clean_optional_value(Some(self.reasoning_effort.as_str())),
             timeout: Duration::from_secs(self.timeout_secs),
-            progress: self.progress_update_enabled.then(|| ProgressUpdateConfig {
+            progress: (!local && self.progress_update_enabled).then(|| ProgressUpdateConfig {
                 after: Duration::from_secs(self.progress_update_after_secs),
                 interval: Duration::from_secs(self.progress_update_interval_secs),
             }),
@@ -4155,6 +4160,25 @@ mod tests {
 
         let config = args.activity_summary_config().unwrap();
         assert_eq!(config.api_key, "sk-test");
+    }
+
+    #[test]
+    fn local_activity_status_needs_no_key_or_progress_model() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[("OPENAI_API_KEY", "")]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://localhost/test",
+            "--session-activity-summary-enabled",
+            "true",
+            "--session-activity-summary-model",
+            "local",
+        ])
+        .unwrap();
+        let config = args.activity_summary_config().unwrap();
+        assert!(config.api_key.is_empty());
+        assert!(config.progress.is_none());
     }
 
     #[test]

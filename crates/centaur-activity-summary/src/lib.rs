@@ -11,6 +11,14 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use thiserror::Error;
 
+/// Derive temporary status labels from typed activity without a model call.
+pub const LOCAL_MODEL: &str = "local";
+
+pub enum SummaryInput {
+    Status(&'static str),
+    Prompt(String),
+}
+
 pub const SESSION_ACTIVITY_SUMMARY_EVENT: &str = "session.activity_summary";
 pub const SESSION_PROGRESS_UPDATE_EVENT: &str = "session.progress_update";
 
@@ -196,7 +204,12 @@ impl<K> ExecutionActivity<K> {
         }
     }
 
-    pub fn prepare_publish(&mut self, now: Instant, min_interval: Duration) -> Option<String> {
+    pub fn prepare_publish(
+        &mut self,
+        now: Instant,
+        min_interval: Duration,
+        model: &str,
+    ) -> Option<SummaryInput> {
         if self.facts.is_empty() {
             return None;
         }
@@ -217,8 +230,13 @@ impl<K> ExecutionActivity<K> {
         {
             return None;
         }
+        let input = if model == LOCAL_MODEL {
+            SummaryInput::Status(self.facts.back()?.local_status()?)
+        } else {
+            SummaryInput::Prompt(self.prompt())
+        };
         self.last_attempt_at = Some(now);
-        Some(self.prompt())
+        Some(input)
     }
 
     pub fn prompt(&self) -> String {
@@ -280,6 +298,27 @@ impl ActivityFact {
             signal: ActivitySignal::Low,
             text: strip_mentions(&text.into()),
         }
+    }
+
+    // Only fixed labels can reach the chat. Never interpolate command text,
+    // tool arguments, reasoning, or an arbitrary tool name.
+    fn local_status(&self) -> Option<&'static str> {
+        Some(match self.kind {
+            "files" => "Updating files",
+            "plan" => "Planning next steps",
+            "tool" if self.text.starts_with("finished using ") => "Reviewing results",
+            "tool" => match self.text.strip_prefix("using ")? {
+                "centaur_catalog_search" => "Finding available tools",
+                "centaur_hand_checkout" => "Preparing the workspace",
+                "centaur_execute" => "Running a task",
+                "git" => "Checking repository changes",
+                "rg" | "grep" | "find" => "Searching files",
+                "websearch" | "web_search" => "Searching the web",
+                "pytest" | "jest" | "vitest" => "Running tests",
+                _ => "Using a tool",
+            },
+            _ => return None,
+        })
     }
 
     pub fn is_publishable(&self) -> bool {
@@ -906,6 +945,13 @@ impl ActivitySummaryClient {
         body
     }
 
+    pub async fn summarize(&self, input: SummaryInput, budget: u16) -> Result<String, ClientError> {
+        match input {
+            SummaryInput::Status(status) => Ok(status.to_owned()),
+            SummaryInput::Prompt(prompt) => self.respond(SYSTEM_PROMPT, &prompt, budget).await,
+        }
+    }
+
     pub async fn respond(
         &self,
         instructions: &str,
@@ -1226,15 +1272,45 @@ mod tests {
     }
 
     #[test]
+    fn local_summaries_use_only_fixed_labels() {
+        let now = Instant::now();
+        let mut state = activity(now);
+        state.push(ActivityFact::high("thinking", "private"));
+        assert!(
+            state
+                .prepare_publish(now, Duration::ZERO, LOCAL_MODEL)
+                .is_none()
+        );
+        for (text, label) in [
+            ("using centaur_hand_checkout", "Preparing the workspace"),
+            ("using private", "Using a tool"),
+            ("finished using private", "Reviewing results"),
+        ] {
+            state.push(ActivityFact::high("tool", text));
+            assert!(
+                matches!(state.prepare_publish(now, Duration::ZERO, LOCAL_MODEL), Some(SummaryInput::Status(value)) if value == label)
+            );
+        }
+    }
+
+    #[test]
     fn throttles_unchanged_activity() {
         let mut state = activity(Instant::now());
         let now = Instant::now();
         state.push(ActivityFact::high("tool", "using websearch"));
-        assert!(state.prepare_publish(now, Duration::from_secs(8)).is_some());
+        assert!(
+            state
+                .prepare_publish(now, Duration::from_secs(8), "test-model")
+                .is_some()
+        );
         state.last_published_signature = Some(state.signature());
         assert!(
             state
-                .prepare_publish(now + Duration::from_secs(9), Duration::from_secs(8))
+                .prepare_publish(
+                    now + Duration::from_secs(9),
+                    Duration::from_secs(8),
+                    "test-model"
+                )
                 .is_none()
         );
     }
@@ -1245,7 +1321,11 @@ mod tests {
         let now = Instant::now();
         state.push(ActivityFact::low("command", "checking tool help"));
 
-        assert!(state.prepare_publish(now, Duration::from_secs(8)).is_none());
+        assert!(
+            state
+                .prepare_publish(now, Duration::from_secs(8), "test-model")
+                .is_none()
+        );
     }
 
     #[test]

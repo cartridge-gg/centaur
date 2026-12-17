@@ -30,6 +30,8 @@ pub enum ApiError {
     Unprocessable(String),
     #[error("{0}")]
     ServiceUnavailable(String),
+    #[error("All hands are in use. Try again later instead of repeating checkout in this turn.")]
+    HandCapacity,
     /// Server-side misconfiguration or invariant failure. The message is
     /// logged but never returned to the client.
     #[error("{0}")]
@@ -49,9 +51,7 @@ impl From<centaur_hands::HandsError> for ApiError {
         match error {
             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
-            centaur_hands::HandsError::Capacity => {
-                Self::ServiceUnavailable("all hands are in use".to_owned())
-            }
+            centaur_hands::HandsError::Capacity => Self::HandCapacity,
             centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
             centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
@@ -77,7 +77,7 @@ impl IntoResponse for ApiError {
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::HandCapacity | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
             Self::Runtime(SessionRuntimeError::ShuttingDown) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
@@ -113,7 +113,7 @@ impl IntoResponse for ApiError {
         };
         // 5xx error details are server-side faults: log them for operators but
         // never echo internals (SQL text, hostnames, config refs) to clients.
-        let message = if status.is_server_error() {
+        let message = if status.is_server_error() && !matches!(self, Self::HandCapacity) {
             tracing::error!(
                 status = status.as_u16(),
                 error = %error_chain(&self),
@@ -206,6 +206,23 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use centaur_iron_control::{IronControlError, PrincipalDerivationError};
+
+    #[tokio::test]
+    async fn only_hand_capacity_is_safe_to_expose_on_unavailable() {
+        for (error, expected) in [
+            (centaur_hands::HandsError::Capacity, "All hands are in use"),
+            (
+                centaur_hands::HandsError::NotReady("private".into()),
+                "internal server error",
+            ),
+        ] {
+            let response = ApiError::from(error).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(body["error"].as_str().unwrap().starts_with(expected));
+        }
+    }
 
     #[test]
     fn principal_derivation_errors_are_bad_requests() {

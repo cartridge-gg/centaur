@@ -7,9 +7,8 @@ use std::{
 use centaur_activity_summary::{
     ActivitySummaryClient, ClientError, ExecutionActivity, PROGRESS_UPDATE_CONCURRENCY,
     PROGRESS_UPDATE_MAX_OUTPUT_TOKENS, PROGRESS_UPDATE_PROMPT, PROGRESS_UPDATE_TICK,
-    SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT, SYSTEM_PROMPT,
-    activity_fact_from_line, clean_goal_text, sanitize_progress_update, sanitize_summary,
-    string_at, summaries_are_similar,
+    SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT, activity_fact_from_line,
+    clean_goal_text, sanitize_progress_update, sanitize_summary, string_at, summaries_are_similar,
 };
 pub(crate) use centaur_activity_summary::{ActivitySummaryConfig, ProgressUpdateConfig};
 use centaur_session_core::{MessageRole, SessionEvent, ThreadKey, ThreadKeyError};
@@ -203,7 +202,7 @@ impl ActivitySummaryWorker {
                     )
                 });
             state.push(fact);
-            state.prepare_publish(now, self.config.min_interval)
+            state.prepare_publish(now, self.config.min_interval, &self.config.model)
         };
 
         let Some(prompt) = publish else {
@@ -212,7 +211,7 @@ impl ActivitySummaryWorker {
 
         let summary = match self
             .client
-            .respond(SYSTEM_PROMPT, &prompt, self.config.max_output_tokens)
+            .summarize(prompt, self.config.max_output_tokens)
             .await
         {
             Ok(summary) => summary,

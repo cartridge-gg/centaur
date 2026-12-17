@@ -63,6 +63,7 @@ const options: SlackbotV2Options = {
   agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
   apiKey: optionalEnv('SLACKBOT_API_KEY'),
   assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
+  streamTaskDisplayMode: streamTaskDisplayModeEnv('SLACKBOTV2_STREAM_TASK_DISPLAY_MODE'),
   activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
   autoJoinCreatedChannels: booleanEnv('SLACKBOTV2_AUTO_JOIN_CREATED_CHANNELS', false),
   botToken,
@@ -241,6 +242,13 @@ function messageOverridesStrategyModeEnv(name: string): 'flags' | 'llm' {
   if (!value) return 'flags'
   if (value === 'flags' || value === 'llm') return value
   throw new Error(`${name} must be "flags" or "llm"`)
+}
+
+function streamTaskDisplayModeEnv(name: string): SlackbotV2Options['streamTaskDisplayMode'] {
+  const value = optionalEnv(name)?.toLowerCase()
+  if (!value) return undefined
+  if (value === 'none' || value === 'plan' || value === 'timeline') return value
+  throw new Error(`${name} must be "none", "plan", or "timeline"`)
 }
 
 function responseMetadataModeEnv(name: string): 'first' | 'always' | 'never' {

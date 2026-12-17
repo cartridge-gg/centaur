@@ -3759,6 +3759,35 @@ describe('slackbotv2', () => {
     await Promise.all(waits)
   })
 
+  it('streams the answer without task details in none mode', async () => {
+    bot = createProductionDefaultTestBot({ streamTaskDisplayMode: 'none', activitySummaryStatusEnabled: true })
+    codexApi.autoRespond = false
+    const parent = await postUserMessage('Context before hidden progress.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> check progress`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await waitFor(() => codexApi.streamCount === 1)
+    expect(codexApi.executes).toHaveLength(1)
+    const key = threadKey(parent.ts)
+    codexApi.emitSessionEvent(key, 'session.activity_summary', {
+      execution_id: 'exe-hidden',
+      summary: 'Searching files'
+    })
+    codexApi.emitOutputLine(key, JSON.stringify({
+      type: 'item.started',
+      item: { id: 'hidden', type: 'commandExecution', command: 'pwd', status: 'inProgress' }
+    }))
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Answer only.' }))
+    await mention.finished()
+    const chunks = slackStreamTranscripts(slackApi.calls).flatMap(t => t.chunks)
+    expect(chunks.every(chunk => chunk.type === 'markdown_text')).toBe(true)
+    const text = await threadText(parent.ts)
+    expect(text).not.toContain('Command execution')
+    expect(text).toContain('Answer only.')
+    expect(text).not.toContain('Searching files')
+    const statuses = slackApi.calls.filter(call => call.method === 'assistant.threads.setStatus')
+    expect(statuses.map(call => stringField(call.body.status))).toEqual(['Thinking...', 'Searching files', ''])
+  })
+
   it('shows visible task progress by default when activity summary status is disabled', async () => {
     bot = createProductionDefaultTestBot()
     codexApi.autoRespond = false
