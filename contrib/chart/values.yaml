@@ -932,6 +932,7 @@ apiRs:
   sandboxIdleCleanupBackstopSecs: 21600 # 6 hours
   activitySummary:
     enabled: false
+    # "local" uses fixed activity labels without a model or API key and disables periodic chat updates.
     model: gpt-5.4-nano
     # Deprecated compatibility fallback. Prefer OPENAI_BASE_URL in apiRs.extraEnv.
     openaiBaseUrl: https://api.openai.com/v1
@@ -1022,6 +1023,9 @@ slackbotv2:
   # Slack assistant response, every response, or no responses. Independent of
   # the optional Console link below.
   responseMetadataMode: first
+  # In slackbotv2.extraEnv set SLACKBOTV2_STREAM_TASK_DISPLAY_MODE to
+  # "none" (markdown only), "plan" or "timeline". Omit to follow the
+  # activity summary setting. The transient assistant status is separate.
   # Include the Codex service tier when a response metadata footer is rendered.
   # This does not cause the footer to appear on additional responses.
   responseServiceTierEnabled: false

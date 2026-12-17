@@ -16,8 +16,8 @@ use centaur_activity_summary::{
     ActivityFact, ActivitySummaryClient, ActivitySummaryConfig, ClientError, ExecutionActivity,
     PROGRESS_UPDATE_CONCURRENCY, PROGRESS_UPDATE_MAX_OUTPUT_TOKENS, PROGRESS_UPDATE_PROMPT,
     PROGRESS_UPDATE_TICK, ProgressUpdateConfig, SESSION_ACTIVITY_SUMMARY_EVENT,
-    SESSION_PROGRESS_UPDATE_EVENT, SYSTEM_PROMPT, clean_goal_text, is_low_signal_commentary,
-    one_line, sanitize_progress_update, sanitize_summary, summaries_are_similar,
+    SESSION_PROGRESS_UPDATE_EVENT, clean_goal_text, is_low_signal_commentary, one_line,
+    sanitize_progress_update, sanitize_summary, summaries_are_similar,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -76,6 +76,8 @@ fn from_lookup(
         }
         None => Some("low".to_owned()),
     };
+    let model = get("SESSION_ACTIVITY_SUMMARY_MODEL").unwrap_or_else(|| "gpt-5.4-nano".to_owned());
+    let local = model == centaur_activity_summary::LOCAL_MODEL;
     Some(ActivitySummaryConfig {
         base_url: base_url.trim_end_matches('/').to_owned(),
         api_key: get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
@@ -85,14 +87,16 @@ fn from_lookup(
         min_interval: Duration::from_secs(
             u64_env("SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS", 5).max(1),
         ),
-        model: get("SESSION_ACTIVITY_SUMMARY_MODEL").unwrap_or_else(|| "gpt-5.4-nano".to_owned()),
+        model,
         reasoning_effort,
         timeout: Duration::from_secs(u64_env("SESSION_ACTIVITY_SUMMARY_TIMEOUT_SECS", 5).max(1)),
-        progress: bool_env("SESSION_PROGRESS_UPDATE_ENABLED").then(|| ProgressUpdateConfig {
-            after: Duration::from_secs(u64_env("SESSION_PROGRESS_UPDATE_AFTER_SECS", 60)),
-            interval: Duration::from_secs(
-                u64_env("SESSION_PROGRESS_UPDATE_INTERVAL_SECS", 120).max(1),
-            ),
+        progress: (!local && bool_env("SESSION_PROGRESS_UPDATE_ENABLED")).then(|| {
+            ProgressUpdateConfig {
+                after: Duration::from_secs(u64_env("SESSION_PROGRESS_UPDATE_AFTER_SECS", 60)),
+                interval: Duration::from_secs(
+                    u64_env("SESSION_PROGRESS_UPDATE_INTERVAL_SECS", 120).max(1),
+                ),
+            }
         }),
     })
 }
@@ -381,7 +385,10 @@ impl BrainActivitySummaryWorker {
             }
         };
 
-        let Some(prompt) = turn.activity.prepare_publish(now, self.config.min_interval) else {
+        let Some(prompt) =
+            turn.activity
+                .prepare_publish(now, self.config.min_interval, &self.config.model)
+        else {
             return;
         };
         let signature = turn.activity.signature();
@@ -399,7 +406,7 @@ impl BrainActivitySummaryWorker {
             };
             let outcome = async {
                 let raw = client
-                    .respond(SYSTEM_PROMPT, &prompt, max_output_tokens)
+                    .summarize(prompt, max_output_tokens)
                     .await
                     .map_err(|e| e.to_string())?;
                 let Some(summary) = sanitize_summary(&raw) else {
