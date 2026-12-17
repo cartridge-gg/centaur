@@ -6453,6 +6453,93 @@ describe('proactive replies', () => {
     expect(calls[2]!.message.text).toBe('and after that?')
   })
 
+  it('answers each later message of a followed thread with no classifier', async () => {
+    bot = createTestBot({ channelDefaults: { [CHANNEL_ID]: { threadFollow: true } } })
+    const threadTs = await mentionThread('Followed thread context.')
+
+    await reply('thanks, and staging?', threadTs)
+    expect(codexApi.executes).toHaveLength(2)
+    expect(sessionMessageTexts(codexApi.appends.flatMap(append => append.body.messages)))
+      .toContain('thanks, and staging?')
+    expect(await threadText(threadTs)).toContain('Executed request 2.')
+
+    // A new top-level message still needs a mention.
+    const other = await postUserMessage('Nobody asked the bot here.')
+    await reply('nor here', other.ts)
+    expect(codexApi.executes).toHaveLength(2)
+  })
+
+  it('follows a thread of several people under the single_player policy, with no classifier call', async () => {
+    const calls = createProactiveBot(
+      () => ({ respond: false }),
+      { channelDefaults: { [CHANNEL_ID]: { threadFollow: true } } },
+      undefined,
+      undefined,
+      'single_player'
+    )
+    const threadTs = await mentionThread('Followed thread of two people.')
+
+    await reply('second person here', threadTs, slackB)
+    await reply('first person again', threadTs)
+    expect(calls).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(3)
+  })
+
+  it('answers a file with no text in a followed thread, and skips an empty message', async () => {
+    bot = createTestBot({ channelDefaults: { [CHANNEL_ID]: { threadFollow: true } } })
+    const threadTs = await mentionThread('Followed file context.')
+    const send = async (event: Record<string, unknown>) => {
+      const delivery = await sendMessage('placeholder', { threadTs, event: { text: '', ...event } })
+      await delivery.finished()
+      await waitFor(async () =>
+        (await bot.chat.getState().get<Record<string, unknown>>(`thread-state:${threadKey(threadTs)}`))
+          ?.activeExecution !== true
+      )
+    }
+
+    await send({})
+    expect(codexApi.executes).toHaveLength(1)
+    await send({
+      subtype: 'file_share',
+      files: [{ id: 'F-follow', mimetype: 'text/plain', name: 'clip.txt', size: 4 }]
+    })
+    expect(codexApi.executes).toHaveLength(2)
+    // A file with text right after a mention is 1 turn too, not a late-file repair as well.
+    await send({
+      subtype: 'file_share',
+      text: 'and this one',
+      files: [{ id: 'F-follow-2', mimetype: 'text/plain', name: 'clip-2.txt', size: 4 }]
+    })
+    expect(codexApi.executes).toHaveLength(3)
+  })
+
+  it('a bare stop ends a followed thread until the next mention', async () => {
+    const interrupts: string[] = []
+    bot = createTestBot({
+      channelDefaults: { [CHANNEL_ID]: { threadFollow: true } },
+      fetch: async (input, init) => {
+        if (!String(input).endsWith('/interrupt')) return globalThis.fetch(input, init)
+        interrupts.push(String(input))
+        return Response.json({ ok: true, interrupted: false, thread_key: 'unused' })
+      }
+    })
+    const threadTs = await mentionThread('Followed stop context.')
+    await reply('go on', threadTs)
+    expect(codexApi.executes).toHaveLength(2)
+
+    await reply('stop', threadTs)
+    expect(interrupts).toHaveLength(1)
+    await reply('people talk here now', threadTs)
+    expect(codexApi.executes).toHaveLength(2)
+    const state = await bot.chat.getState()
+      .get<Record<string, unknown>>(`thread-state:${threadKey(threadTs)}`)
+    expect(state?.proactiveEligible).toBe(false)
+
+    await reply(`<@${BOT_USER_ID}> one more`, threadTs)
+    expect((await bot.chat.getState()
+      .get<Record<string, unknown>>(`thread-state:${threadKey(threadTs)}`))?.proactiveEligible).toBe(true)
+  })
+
   it('single_player replies proactively in single-user threads and skips multiplayer threads', async () => {
     const calls = createProactiveBot(() => ({ respond: true }), {}, undefined, undefined, 'single_player')
     const threadTs = await mentionThread('Single-player context.')

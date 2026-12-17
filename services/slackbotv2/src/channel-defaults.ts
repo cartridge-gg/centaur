@@ -7,7 +7,8 @@
  *   SLACKBOTV2_CHANNEL_DEFAULTS='{
  *     "C0ENG":     {"persona": "eng", "harness": "claude", "model": "opus", "reasoning": "high"},
  *     "C0TRIAGE":  {"reasoning": "low"},
- *     "C0BEDROCK": {"provider": "bedrock", "model": "gpt-5.2"}
+ *     "C0BEDROCK": {"provider": "bedrock", "model": "gpt-5.2"},
+ *     "C0PAIR":    {"threadFollow": true}
  *   }'
  *
  * Fields are independent. Precedence (in index.ts): per-thread override, then
@@ -16,11 +17,18 @@
  * threads or override a persona's default harness); `reasoning` affects Codex
  * and Claude Code. `persona` applies only when a session is created, like
  * `--persona`.
+ *
+ * `threadFollow` (default false) is not a harness field: once the bot was
+ * mentioned in a thread of the channel, it replies to each later message there
+ * without a mention, until a stop or the mute button. It needs no proactivity
+ * classifier.
  */
 
 import { normalizeHarnessOverrides, PERSONA_ID_PATTERN, type HarnessOverrides } from './overrides'
 
-export type ChannelDefaults = Record<string, HarnessOverrides>
+export type ChannelDefault = HarnessOverrides & { threadFollow?: boolean }
+
+export type ChannelDefaults = Record<string, ChannelDefault>
 
 /**
  * Parses `SLACKBOTV2_CHANNEL_DEFAULTS` into a channel→overrides map (empty for
@@ -50,25 +58,33 @@ export function parseChannelDefaults(
     if (!key) continue
     if (!isPlainObject(rawEntry)) {
       onError?.(
-        `channel ${key}: expected an object of persona/harness/model/provider/reasoning fields`
+        `channel ${key}: expected an object of persona/harness/model/provider/reasoning/threadFollow fields`
       )
       continue
     }
-    const overrides = normalizeHarnessOverrides(rawEntry, message => onError?.(`channel ${key}: ${message}`))
+    const overrides: ChannelDefault = normalizeHarnessOverrides(rawEntry, message =>
+      onError?.(`channel ${key}: ${message}`)
+    )
     const persona = typeof rawEntry.persona === 'string' ? rawEntry.persona.trim() : ''
     if (PERSONA_ID_PATTERN.test(persona)) {
       overrides.personaId = persona
     } else if (rawEntry.persona !== undefined) {
       onError?.(`channel ${key}: invalid persona id ${JSON.stringify(rawEntry.persona)}`)
     }
+    if (typeof rawEntry.threadFollow === 'boolean') {
+      overrides.threadFollow = rawEntry.threadFollow
+    } else if (rawEntry.threadFollow !== undefined) {
+      onError?.(`channel ${key}: threadFollow must be true or false`)
+    }
     if (
       !overrides.personaId &&
       !overrides.harnessType &&
       !overrides.model &&
       !overrides.provider &&
-      !overrides.reasoning
+      !overrides.reasoning &&
+      overrides.threadFollow === undefined
     ) {
-      onError?.(`channel ${key}: no usable persona/harness/model/provider/reasoning fields`)
+      onError?.(`channel ${key}: no usable persona/harness/model/provider/reasoning/threadFollow fields`)
       continue
     }
     result[key] = overrides
@@ -99,9 +115,17 @@ export function channelIdFromThreadId(threadId: string): string | undefined {
 export function resolveChannelDefault(
   defaults: ChannelDefaults | undefined,
   threadId: string
-): HarnessOverrides | undefined {
+): ChannelDefault | undefined {
   if (!defaults) return undefined
   const channelId = channelIdFromThreadId(threadId)
   if (!channelId) return undefined
   return defaults[channelId]
+}
+
+/** Whether the bot replies to every later message of a thread it was mentioned in. */
+export function threadFollowEnabled(
+  defaults: ChannelDefaults | undefined,
+  threadId: string
+): boolean {
+  return resolveChannelDefault(defaults, threadId)?.threadFollow === true
 }

@@ -90,7 +90,7 @@ import {
   type SlackStopBlock
 } from './response-context'
 import { configuredModels, findConfiguredModel } from './model-catalog'
-import { resolveChannelDefault } from './channel-defaults'
+import { resolveChannelDefault, threadFollowEnabled } from './channel-defaults'
 import { proactiveThreadMessage } from './proactive-classifier'
 import { resolveProactivityRules, type ProactivityRule } from './proactivity-rules'
 import {
@@ -585,6 +585,17 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     )
   }
 
+  // A followed thread needs no classifier, but its reply waits for the turn of
+  // another message as a proactive one does, so it runs after the ack as well.
+  const scheduleFollowedMessage = (thread: Thread<SlackbotV2ThreadState>, message: ChatMessage) => {
+    backgroundWaitUntil(
+      handleFollowedMessage(thread, message, { options, state, steeringReactions }).catch(error => {
+        const trace = createHandoffTrace(thread, message, 'execute')
+        traceWarn(options, 'slackbotv2_thread_follow_failed', trace, { error: errorMessage(error) })
+      })
+    )
+  }
+
   // Slack does not classify mentions inside Block Kit or legacy attachments as
   // app_mention events. Alertmanager uses attachment.pretext, so inspect rich
   // payloads after Chat SDK has verified the webhook and before executing.
@@ -617,11 +628,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!(await isAllowedSlackMessage(message, options, logger))) return
-    if (isSinglePlayerPolicy(options.proactivity)) {
+    if (singlePlayerOnly(options, thread.id)) {
       await recordProactiveHumanParticipants(state, thread.id, [message])
     }
     if (slackRichTextMentionsUser(message.raw, options.botUserId)) message.isMention = true
     if (message.isMention !== true) {
+      if (threadFollowEnabled(options.channelDefaults, thread.id)) {
+        scheduleFollowedMessage(thread, message)
+        return
+      }
       const proactivity = options.proactivity
       if (proactivity) {
         scheduleProactiveMessage(thread, message, proactivity)
@@ -849,7 +864,7 @@ async function handleSlackMessageHandoff(
     if (!input.proactive && await handleStopCommand(thread, message, input.options, input.trigger)) {
       return
     }
-    if (isSinglePlayerPolicy(input.options.proactivity)) {
+    if (singlePlayerOnly(input.options, thread.id)) {
       await recordProactiveHumanParticipants(input.state, thread.id, [message])
     }
     if (input.proactive) {
@@ -859,14 +874,17 @@ async function handleSlackMessageHandoff(
         return
       }
       if (
-        isSinglePlayerPolicy(input.options.proactivity)
+        singlePlayerOnly(input.options, thread.id)
         && await isProactiveMultiplayer(input.state, thread.id)
       ) {
         traceLog(input.options, 'slackbotv2_proactive_handoff_multiplayer', trace, { trigger: input.trigger })
         return
       }
     }
-    if (input.options.proactivity && PROACTIVE_ELIGIBILITY_TRIGGERS.has(input.trigger)) {
+    if (
+      (input.options.proactivity || threadFollowEnabled(input.options.channelDefaults, thread.id))
+      && PROACTIVE_ELIGIBILITY_TRIGGERS.has(input.trigger)
+    ) {
       // Only a mention lifts a mute; the mute marker outranks a proactive
       // handoff that races the click and sets eligibility again.
       await thread.setState(input.proactive
@@ -1201,31 +1219,88 @@ async function handleProactiveMessage(
     ? rules?.find(rule => rule.name === rulesDecision.value.rule)
     : undefined
   if (matchedRule) decisionFields.rule = matchedRule.name
-  const claim = await claimThreadTurn(thread, input.state)
-  if (!claim) {
-    record('skip_claimed', decisionFields)
-    return
-  }
-  const releaseClaim = claim.release
-  try {
+  await replyUnmentioned(thread, message, input, {
+    fields: decisionFields,
+    record,
+    rule: matchedRule,
     // A stop, mute, second human, or another execution may have landed while the classifier ran.
-    const lateSkipReason = proactiveSkipReason(
+    skipReason: async () => proactiveSkipReason(
       rules,
       (await thread.state) ?? {},
       message,
       singlePlayer && await isProactiveMultiplayer(input.state, thread.id)
     )
+  })
+}
+
+/**
+ * Replies to an unmentioned message in a channel whose default sets
+ * `threadFollow`: every message of a thread the bot was mentioned in, until a
+ * stop or a mute. A bare stop command interrupts the run, as a mentioned one
+ * does, because nobody needs a mention to talk to the bot here.
+ */
+async function handleFollowedMessage(
+  thread: Thread<SlackbotV2ThreadState>,
+  message: ChatMessage,
+  input: {
+    options: SlackbotV2Options
+    state: StateAdapter
+    steeringReactions: SteeringReactionController
+  }
+): Promise<void> {
+  const trace = createHandoffTrace(thread, message, 'execute')
+  const record = (outcome: string, fields: JsonObject = {}) => {
+    slackbotMetrics.proactiveDecisions.inc({ outcome })
+    traceLog(input.options, 'slackbotv2_thread_follow_decision', trace, { outcome, ...fields })
+  }
+  const skipReason = async () => {
+    const reason = proactiveSkipReason(undefined, (await thread.state) ?? {}, message, false)
+    // People post a file with no text; there is no classifier here that needs the text.
+    return reason === 'empty' && message.attachments.length > 0 ? undefined : reason
+  }
+  const reason = await skipReason()
+  if (reason) {
+    record(`skip_${reason}`)
+    return
+  }
+  if (await handleStopCommand(thread, message, input.options, 'thread_follow')) return
+  await replyUnmentioned(thread, message, input, { fields: { layer: 'follow' }, record, skipReason })
+}
+
+/** Takes the thread's turn and hands over an unmentioned message that gets a reply. */
+async function replyUnmentioned(
+  thread: Thread<SlackbotV2ThreadState>,
+  message: ChatMessage,
+  input: {
+    options: SlackbotV2Options
+    state: StateAdapter
+    steeringReactions: SteeringReactionController
+  },
+  decision: {
+    fields: JsonObject
+    record: (outcome: string, fields?: JsonObject) => void
+    rule?: ProactivityRule
+    skipReason: () => Promise<string | undefined>
+  }
+): Promise<void> {
+  const claim = await claimThreadTurn(thread, input.state)
+  if (!claim) {
+    decision.record('skip_claimed', decision.fields)
+    return
+  }
+  try {
+    const lateSkipReason = await decision.skipReason()
     if (lateSkipReason) {
-      record(`skip_${lateSkipReason}`, decisionFields)
+      decision.record(`skip_${lateSkipReason}`, decision.fields)
       return
     }
-    record('respond', decisionFields)
+    decision.record('respond', decision.fields)
     await handleSlackMessageHandoff(thread, message, {
       assistantStatusRequested: true,
       mode: 'execute',
-      options,
+      options: input.options,
       proactive: true,
-      proactiveRule: matchedRule,
+      proactiveRule: decision.rule,
       state: input.state,
       steeringReactions: input.steeringReactions,
       // A rule match may start a thread under a top-level message.
@@ -1233,7 +1308,7 @@ async function handleProactiveMessage(
       trigger: 'proactive'
     })
   } finally {
-    await releaseClaim()
+    await claim.release()
   }
 }
 
@@ -1297,6 +1372,12 @@ function proactiveRuleContext(rule: ProactivityRule): string {
 
 function isSinglePlayerPolicy(proactivity: SlackbotV2ProactivityOptions | undefined): boolean {
   return proactivity !== undefined && (proactivity.policy ?? 'single_player') === 'single_player'
+}
+
+/** Whether a second human silences unmentioned replies here; a followed channel has no such limit. */
+function singlePlayerOnly(options: SlackbotV2Options, threadId: string): boolean {
+  return isSinglePlayerPolicy(options.proactivity)
+    && !threadFollowEnabled(options.channelDefaults, threadId)
 }
 
 /** Why an unmentioned message gets no proactive reply, or undefined when it may. */
@@ -2212,7 +2293,7 @@ async function syncThreadMessageToSession(
   }
   if (
     input.proactive
-    && isSinglePlayerPolicy(input.options.proactivity)
+    && singlePlayerOnly(input.options, thread.id)
     && await isProactiveMultiplayer(input.state, thread.id)
   ) {
     traceLog(input.options, 'slackbotv2_forward_proactive_multiplayer', trace)
@@ -4797,6 +4878,11 @@ function createLateSlackFileRepair(
           slack_thread_ts: stringField(event.thread_ts),
           slack_user_id: stringField(event.user)
         })
+        return null
+      }
+
+      // A file posted in a followed thread is a followed message: it gets its own turn there.
+      if (stringField(event.thread_ts) && threadFollowEnabled(options.channelDefaults, match.thread.id)) {
         return null
       }
 

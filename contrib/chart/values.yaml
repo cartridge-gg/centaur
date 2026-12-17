@@ -1064,10 +1064,16 @@ slackbotv2:
   # input line so it takes effect. reasoning only affects the codex harness.
   # persona names a deployed persona and applies when a thread's session is
   # created, like --persona.
+  # threadFollow (default false) makes the bot reply to every later message of a
+  # thread it was mentioned in, with no mention and no classifier. A new thread
+  # still needs a mention. A bare "stop" or the Mute button on a reply ends it
+  # until the next mention. It does not need `proactivity`, and where both
+  # apply, threadFollow decides for the channel's mentioned threads.
   # Example:
   #   channelDefaults:
   #     C0ENG: { persona: eng, harness: claude, model: opus, reasoning: high }
   #     C0TRIAGE: { reasoning: low }
+  #     C0PAIR: { threadFollow: true }
   channelDefaults: {}
   # Message overrides strategy for Slack message text. "flags" keeps the legacy
   # deterministic --model/--claude/-rsn strategy. "llm" classifies the message

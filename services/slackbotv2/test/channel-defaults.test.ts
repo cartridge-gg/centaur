@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import {
   channelIdFromThreadId,
   parseChannelDefaults,
-  resolveChannelDefault
+  resolveChannelDefault,
+  threadFollowEnabled
 } from '../src/channel-defaults'
 
 describe('parseChannelDefaults', () => {
@@ -33,6 +34,23 @@ describe('parseChannelDefaults', () => {
     expect(parseChannelDefaults(JSON.stringify({ C0TRIAGE: { reasoning: 'low' } }))).toEqual({
       C0TRIAGE: { reasoning: 'low' }
     })
+  })
+
+  test('accepts threadFollow alone or beside a harness, and reports a non-boolean', () => {
+    const reasons: string[] = []
+    const parsed = parseChannelDefaults(
+      JSON.stringify({
+        C0PAIR: { threadFollow: true },
+        C0BOTH: { harness: 'codex', threadFollow: false },
+        C0BAD: { threadFollow: 'true' }
+      }),
+      reason => reasons.push(reason)
+    )
+    expect(parsed).toEqual({
+      C0PAIR: { threadFollow: true },
+      C0BOTH: { harnessType: 'codex', threadFollow: false }
+    })
+    expect(reasons.some(r => r.includes('C0BAD') && r.includes('threadFollow must be'))).toBe(true)
   })
 
   test('accepts a persona alone and reports an invalid persona id', () => {
@@ -141,5 +159,15 @@ describe('resolveChannelDefault', () => {
     expect(resolveChannelDefault(defaults, 'slack:C0OTHER:ts')).toBeUndefined()
     expect(resolveChannelDefault(undefined, 'slack:C0ENG:ts')).toBeUndefined()
     expect(resolveChannelDefault(defaults, 'web:t1')).toBeUndefined()
+  })
+})
+
+describe('threadFollowEnabled', () => {
+  test('is on only in a channel that sets it', () => {
+    const defaults = { C0PAIR: { threadFollow: true }, C0OTHER: { reasoning: 'low' as const } }
+    expect(threadFollowEnabled(defaults, 'slack:C0PAIR:1.2')).toBe(true)
+    expect(threadFollowEnabled(defaults, 'slack:C0OTHER:1.2')).toBe(false)
+    expect(threadFollowEnabled(defaults, 'slack:C0NONE:1.2')).toBe(false)
+    expect(threadFollowEnabled(undefined, 'slack:C0PAIR:1.2')).toBe(false)
   })
 })
