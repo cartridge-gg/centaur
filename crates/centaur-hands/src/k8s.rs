@@ -19,6 +19,13 @@ use k8s_openapi::{
         api::resource::Quantity, apis::meta::v1::ObjectMeta, util::intstr::IntOrString,
     },
 };
+use k8s_openapi::{
+    api::{
+        core::v1::{Service, ServicePort, ServiceSpec},
+        networking::v1::NetworkPolicy,
+    },
+    apimachinery::pkg::apis::meta::v1::OwnerReference,
+};
 use kube::{
     Api, Client,
     api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
@@ -113,6 +120,11 @@ pub struct HandK8sConfig {
     pub image: String,
     pub image_pull_policy: Option<String>,
     pub image_pull_secrets: Vec<String>,
+    pub separate_proxy: bool,
+    pub proxy_node_selector: Option<BTreeMap<String, String>>,
+    pub proxy_tolerations: Option<Vec<Toleration>>,
+    pub proxy_service_account: Option<String>,
+    pub proxy_runtime: Option<Option<String>>,
     pub iron_proxy_image: String,
     pub iron_proxy_image_pull_policy: Option<String>,
     pub iron_proxy_resources: Option<ResourceRequirements>,
@@ -166,7 +178,11 @@ impl KubernetesHandInfra {
     /// One value from a hand's Secret.
     async fn secret_value(&self, id: &str, key: &str) -> HandsResult<String> {
         self.secrets()
-            .get(&secret_name_for_hand(id))
+            .get(&if self.config.separate_proxy && key != "token" {
+                format!("{}-proxy", pod_name_for_hand(id))
+            } else {
+                secret_name_for_hand(id)
+            })
             .await
             .map_err(|error| backend("read hand Secret", error))?
             .data
@@ -211,7 +227,7 @@ impl HandInfra for KubernetesHandInfra {
         let management_api_key = format!("mgmt-{}", uuid::Uuid::new_v4().simple());
         let hand_token = format!("hnd_{}", uuid::Uuid::new_v4().simple());
 
-        let data = BTreeMap::from([
+        let mut data = BTreeMap::from([
             (
                 "token".to_owned(),
                 ByteString(hand_token.as_bytes().to_vec()),
@@ -226,6 +242,10 @@ impl HandInfra for KubernetesHandInfra {
             ),
         ]);
 
+        let proxy_data = self.config.separate_proxy.then(|| {
+            let token = data.remove("token").expect("hand token");
+            std::mem::replace(&mut data, BTreeMap::from([("token".to_owned(), token)]))
+        });
         let secret = Secret {
             metadata: ObjectMeta {
                 name: Some(secret_name.clone()),
@@ -236,11 +256,31 @@ impl HandInfra for KubernetesHandInfra {
             type_: Some("Opaque".to_owned()),
             ..Default::default()
         };
-        if let Err(error) = self.secrets().create(&PostParams::default(), &secret).await {
-            return Err(backend("create hand Secret", error));
+        let secret = self
+            .secrets()
+            .create(&PostParams::default(), &secret)
+            .await
+            .map_err(|e| backend("create hand Secret", e))?;
+        let mut pod = self.build_pod(&pod_name, &secret_name, &labels);
+        if let Some(data) = proxy_data {
+            let owner = OwnerReference {
+                api_version: "v1".into(),
+                kind: "Secret".into(),
+                name: secret_name.clone(),
+                uid: secret
+                    .metadata
+                    .uid
+                    .ok_or_else(|| HandsError::Backend("missing Secret UID".into()))?,
+                ..Default::default()
+            };
+            if let Err(e) = self.create_proxy_resources(&mut pod, owner, data).await {
+                let _ = self
+                    .secrets()
+                    .delete(&secret_name, &DeleteParams::default())
+                    .await;
+                return Err(e);
+            }
         }
-
-        let pod = self.build_pod(&pod_name, &secret_name, &labels);
         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
             let _ = self
                 .secrets()
@@ -254,39 +294,27 @@ impl HandInfra for KubernetesHandInfra {
     }
 
     async fn observe_hand(&self, id: &str) -> HandObservation {
-        let pod = match self.pods().get(&pod_name_for_hand(id)).await {
+        let name = pod_name_for_hand(id);
+        let pod = match self.pods().get(&name).await {
             Ok(pod) => pod,
             Err(error) if is_not_found(&error) => return HandObservation::Gone,
             Err(error) => return HandObservation::Unknown(format!("get hand pod: {error}")),
         };
-        if pod.metadata.deletion_timestamp.is_some() {
-            return HandObservation::Gone;
+        // Observe the actual topology across upgrades and rollbacks. A
+        // missing companion must never cause a leased legacy Hand to retire.
+        let split = pod
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|labels| labels.contains_key("centaur.ai/separate-proxy"));
+        let hand = Self::pod_state(pod);
+        if split && matches!(hand, HandObservation::Ready { .. }) {
+            match self.observe_pod(&format!("{name}-proxy")).await {
+                HandObservation::Ready { .. } => {}
+                other => return other,
+            }
         }
-        let Some(status) = pod.status else {
-            return HandObservation::Pending;
-        };
-        if status.phase.as_deref().is_some_and(|phase| {
-            phase.eq_ignore_ascii_case("failed") || phase.eq_ignore_ascii_case("succeeded")
-        }) {
-            return HandObservation::Gone;
-        }
-        // Hand pods never restart a container (`restartPolicy: Never`), so a
-        // terminated hand or iron-proxy container is permanent: without the
-        // proxy the pod is never Ready again, and without the hand nothing
-        // serves the brain. Either way the hand is gone.
-        if any_container_terminated(&status) {
-            return HandObservation::Gone;
-        }
-        let ready = status.conditions.as_ref().is_some_and(|conditions| {
-            conditions
-                .iter()
-                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-        });
-        let pod_ip = status.pod_ip.filter(|ip| !ip.trim().is_empty());
-        match (ready, pod_ip) {
-            (true, Some(pod_ip)) => HandObservation::Ready { pod_ip },
-            _ => HandObservation::Pending,
-        }
+        hand
     }
 
     async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()> {
@@ -300,6 +328,16 @@ impl HandInfra for KubernetesHandInfra {
             .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map_err(|error| backend("patch hand pod annotations for lease", error))?;
+        if self.config.separate_proxy {
+            self.pods()
+                .patch(
+                    &format!("{pod_name}-proxy"),
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map_err(|e| backend("protect leased proxy", e))?;
+        }
         let labels = Self::labels(&hand.id);
         self.iron_control
             .assign_proxy_principal(proxy_id, principal, None, &labels)
@@ -445,6 +483,175 @@ impl HandInfra for KubernetesHandInfra {
 }
 
 impl KubernetesHandInfra {
+    async fn observe_pod(&self, name: &str) -> HandObservation {
+        let pod = match self.pods().get(name).await {
+            Ok(pod) => pod,
+            Err(error) if is_not_found(&error) => return HandObservation::Gone,
+            Err(error) => return HandObservation::Unknown(format!("get hand pod: {error}")),
+        };
+        Self::pod_state(pod)
+    }
+
+    fn pod_state(pod: Pod) -> HandObservation {
+        if pod.metadata.deletion_timestamp.is_some() {
+            return HandObservation::Gone;
+        }
+        let Some(status) = pod.status else {
+            return HandObservation::Pending;
+        };
+        if status.phase.as_deref().is_some_and(|phase| {
+            phase.eq_ignore_ascii_case("failed") || phase.eq_ignore_ascii_case("succeeded")
+        }) {
+            return HandObservation::Gone;
+        }
+        // Hand pods never restart a container (`restartPolicy: Never`), so a
+        // terminated hand or iron-proxy container is permanent: without the
+        // proxy the pod is never Ready again, and without the hand nothing
+        // serves the brain. Either way the hand is gone.
+        if any_container_terminated(&status) {
+            return HandObservation::Gone;
+        }
+        let ready = status.conditions.as_ref().is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        });
+        let pod_ip = status.pod_ip.filter(|ip| !ip.trim().is_empty());
+        match (ready, pod_ip) {
+            (true, Some(pod_ip)) => HandObservation::Ready { pod_ip },
+            _ => HandObservation::Pending,
+        }
+    }
+
+    // All companion objects share the per-hand Secret's lifetime, including
+    // on partial creation, normal expiry and orphan collection.
+    async fn create_proxy_resources(
+        &self,
+        hand: &mut Pod,
+        owner: OwnerReference,
+        data: BTreeMap<String, ByteString>,
+    ) -> HandsResult<()> {
+        let (proxy, service, policies) = self.split_proxy(hand, owner)?;
+        let params = PostParams::default();
+        self.secrets()
+            .create(
+                &params,
+                &Secret {
+                    metadata: proxy.metadata.clone(),
+                    data: Some(data),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| backend("create proxy Secret", e))?;
+        let net: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        for policy in policies {
+            net.create(&params, &policy)
+                .await
+                .map_err(|e| backend("create hand tunnel policy", e))?;
+        }
+        let services: Api<Service> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        services
+            .create(&params, &service)
+            .await
+            .map_err(|e| backend("create hand proxy Service", e))?;
+        self.pods()
+            .create(&params, &proxy)
+            .await
+            .map_err(|e| backend("create hand proxy", e))?;
+        Ok(())
+    }
+
+    fn split_proxy(
+        &self,
+        hand: &mut Pod,
+        owner: OwnerReference,
+    ) -> HandsResult<(Pod, Service, Vec<NetworkPolicy>)> {
+        let name = hand.metadata.name.clone().expect("built hand name");
+        let proxy_name = format!("{name}-proxy");
+        let mut proxy = hand.clone();
+        hand.metadata
+            .labels
+            .as_mut()
+            .expect("built labels")
+            .insert("centaur.ai/separate-proxy".into(), "true".into());
+        let labels = proxy.metadata.labels.as_mut().expect("built labels");
+        labels.insert(HAND_LABEL.into(), "hand-proxy".into());
+        labels.insert("centaur.ai/iron-proxy".into(), "true".into());
+        let selector = labels.clone();
+        proxy.metadata.name = Some(proxy_name.clone());
+        proxy.metadata.owner_references = Some(vec![owner.clone()]);
+        let spec = proxy.spec.as_mut().expect("built spec");
+        spec.node_selector = self
+            .config
+            .proxy_node_selector
+            .clone()
+            .or_else(|| spec.node_selector.take());
+        spec.tolerations = self
+            .config
+            .proxy_tolerations
+            .clone()
+            .or_else(|| spec.tolerations.take());
+        spec.service_account_name = self.config.proxy_service_account.clone();
+        if let Some(runtime) = &self.config.proxy_runtime {
+            spec.runtime_class_name = runtime.clone();
+        }
+        spec.containers = vec![self.proxy_container(&proxy_name)];
+        spec.volumes
+            .as_mut()
+            .expect("built volumes")
+            .retain(|v| v.name.starts_with("iron-proxy-"));
+        let client = hand.spec.as_mut().expect("built spec");
+        client.containers.retain(|c| c.name == "hand");
+        client
+            .volumes
+            .as_mut()
+            .expect("built volumes")
+            .retain(|v| v.name.starts_with("hand-"));
+        for var in client.containers[0].env.iter_mut().flatten() {
+            if matches!(
+                var.name.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy"
+            ) {
+                var.value = Some(format!("http://{proxy_name}:{PROXY_TUNNEL_PORT}"));
+            }
+        }
+        let service = Service {
+            metadata: ObjectMeta {
+                name: Some(proxy_name.clone()),
+                owner_references: Some(vec![owner.clone()]),
+                labels: Some(selector.clone()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                selector: Some(selector.clone()),
+                ports: Some(vec![ServicePort {
+                    port: i32::from(PROXY_TUNNEL_PORT),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut policies = Vec::new();
+        let client_labels = hand.metadata.labels.as_ref().expect("built labels");
+        for (suffix, direction, peer, local, remote) in [
+            ("in", "ingress", "from", &selector, client_labels),
+            ("out", "egress", "to", client_labels, &selector),
+        ] {
+            let policy = serde_json::json!({
+                "metadata":{"name":format!("{proxy_name}-{suffix}"),"ownerReferences":[owner]},
+                "spec":{"podSelector":{"matchLabels":local},"policyTypes":[if direction=="ingress" {"Ingress"} else {"Egress"}],
+                    (direction):[{(peer):[{"podSelector":{"matchLabels":remote}}],"ports":[{"protocol":"TCP","port":PROXY_TUNNEL_PORT}]}]}
+            });
+            policies.push(
+                serde_json::from_value(policy)
+                    .map_err(|e| backend("build hand tunnel policy", e))?,
+            );
+        }
+        Ok((proxy, service, policies))
+    }
+
     fn build_pod(
         &self,
         pod_name: &str,
@@ -620,7 +827,15 @@ impl KubernetesHandInfra {
             secret_env(secret_name, "proxy-token", "IRON_PROXY_TOKEN"),
         );
         for (name, value) in [
-            ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
+            (
+                "IRON_PROXY_TUNNEL_LISTEN",
+                (if self.config.separate_proxy {
+                    ":8080"
+                } else {
+                    PROXY_TUNNEL_LISTEN
+                })
+                .to_owned(),
+            ),
             ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
             ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
             (
@@ -711,10 +926,21 @@ impl KubernetesHandInfra {
         hand: &HandBox,
         principal: &str,
     ) -> HandsResult<()> {
-        let pod_ip = hand
-            .pod_ip
-            .as_deref()
-            .ok_or_else(|| HandsError::Backend(format!("hand {} has no pod IP", hand.id)))?;
+        let proxy_ip;
+        let pod_ip = if self.config.separate_proxy {
+            let HandObservation::Ready { pod_ip } = self
+                .observe_pod(&format!("{}-proxy", pod_name_for_hand(&hand.id)))
+                .await
+            else {
+                return Err(HandsError::Backend("hand proxy unavailable".into()));
+            };
+            proxy_ip = pod_ip;
+            &proxy_ip
+        } else {
+            hand.pod_ip
+                .as_deref()
+                .ok_or_else(|| HandsError::Backend(format!("hand {} has no pod IP", hand.id)))?
+        };
         let host = if pod_ip.contains(':') {
             format!("[{pod_ip}]")
         } else {
@@ -1019,6 +1245,11 @@ mod tests {
                 image: "hand:test".to_owned(),
                 image_pull_policy: None,
                 image_pull_secrets: Vec::new(),
+                separate_proxy: false,
+                proxy_node_selector: None,
+                proxy_tolerations: None,
+                proxy_service_account: None,
+                proxy_runtime: None,
                 iron_proxy_image: "iron-proxy:test".to_owned(),
                 iron_proxy_image_pull_policy: None,
                 iron_proxy_resources: None,
@@ -1155,6 +1386,103 @@ mod tests {
             proxy.seccomp_profile.map(|profile| profile.type_),
             Some("RuntimeDefault".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn split_proxy_is_private_to_one_hand() {
+        let mut infra = test_infra();
+        infra.config.separate_proxy = true;
+        infra.config.proxy_node_selector =
+            Some(BTreeMap::from([("pool".into(), "proxies".into())]));
+        infra.config.proxy_service_account = Some("proxy".into());
+        let id = "hnd_test";
+        let mut pod = infra.build_pod(
+            &pod_name_for_hand(id),
+            &secret_name_for_hand(id),
+            &KubernetesHandInfra::labels(id),
+        );
+        let owner = OwnerReference {
+            api_version: "v1".into(),
+            kind: "Secret".into(),
+            name: secret_name_for_hand(id),
+            uid: "test".into(),
+            ..Default::default()
+        };
+        let (proxy, service, policies) = infra.split_proxy(&mut pod, owner.clone()).unwrap();
+        for object in [
+            &proxy.metadata,
+            &service.metadata,
+            &policies[0].metadata,
+            &policies[1].metadata,
+        ] {
+            assert_eq!(
+                object.owner_references.as_deref(),
+                Some(std::slice::from_ref(&owner))
+            );
+        }
+        for part in [&pod, &proxy] {
+            assert!(restricted_profile_violations(part).is_empty());
+            let spec = part.spec.as_ref().unwrap();
+            assert_eq!(spec.containers.len(), 1);
+            assert_eq!(spec.automount_service_account_token, Some(false));
+        }
+        let client = pod.spec.unwrap();
+        assert!(client.node_selector.is_none());
+        assert_eq!(client.containers[0].name, "hand");
+        assert!(
+            client
+                .volumes
+                .unwrap()
+                .iter()
+                .all(|v| v.name == "hand-token" || v.name == "hand-ca")
+        );
+        assert!(
+            client.containers[0]
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|v| v.name == "HTTPS_PROXY"
+                    && v.value.as_deref() == Some("http://hand-hnd-test-proxy:8080"))
+        );
+        let server = proxy.spec.unwrap();
+        assert_eq!(server.node_selector.unwrap()["pool"], "proxies");
+        assert_eq!(server.service_account_name.as_deref(), Some("proxy"));
+        assert_eq!(server.containers[0].name, "iron-proxy");
+        assert!(
+            server.containers[0]
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(
+                    |v| v.name == "IRON_PROXY_TUNNEL_LISTEN" && v.value.as_deref() == Some(":8080")
+                )
+        );
+        let svc = service.spec.unwrap();
+        assert_eq!(svc.selector, proxy.metadata.labels);
+        assert_eq!(svc.ports.unwrap().len(), 1);
+        for (policy, dir, peer, local, remote) in [
+            (
+                &policies[0],
+                "ingress",
+                "from",
+                &proxy.metadata,
+                &pod.metadata,
+            ),
+            (&policies[1], "egress", "to", &pod.metadata, &proxy.metadata),
+        ] {
+            let obj = serde_json::to_value(policy).unwrap();
+            assert_eq!(
+                obj["spec"]["podSelector"]["matchLabels"],
+                serde_json::json!(local.labels)
+            );
+            assert_eq!(
+                obj["spec"][dir][0][peer][0]["podSelector"]["matchLabels"],
+                serde_json::json!(remote.labels)
+            );
+            assert_eq!(obj["spec"][dir][0]["ports"][0]["port"], 8080);
+        }
     }
 
     #[test]

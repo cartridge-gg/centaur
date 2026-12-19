@@ -236,6 +236,11 @@ impl Args {
                     .filter(|secret| !secret.is_empty())
                     .map(str::to_owned)
                     .collect(),
+                separate_proxy: self.hands.separate_proxy,
+                proxy_node_selector: proxy.node_selector.clone(),
+                proxy_tolerations: proxy.tolerations.clone(),
+                proxy_service_account: proxy.service_account_name.clone(),
+                proxy_runtime: proxy.runtime_class_name.clone(),
                 iron_proxy_image: proxy.image.clone(),
                 iron_proxy_image_pull_policy: proxy.image_pull_policy.clone(),
                 // Hand code drives its own sidecar, so the sidecar has the
@@ -1252,6 +1257,10 @@ pub(crate) struct ServerArgs {
 
 #[derive(Debug, ClapArgs)]
 struct HandsArgs {
+    /// Run a separate proxy pod per hand. Requires namespace default deny,
+    /// proxy egress and management rules, and Service and NetworkPolicy RBAC.
+    #[arg(long="hands-separate-proxy", env="CENTAUR_HANDS_SEPARATE_PROXY", default_value_t=false, action=clap::ArgAction::Set)]
+    separate_proxy: bool,
     /// Serve the hand lease API and keep a warm pool of hand pods.
     #[arg(
         id = "hands_enabled",
