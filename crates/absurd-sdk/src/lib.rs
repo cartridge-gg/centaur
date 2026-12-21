@@ -1347,6 +1347,48 @@ impl TaskContext {
         Ok(())
     }
 
+    /// Puts the claimed run back to sleep until `wake_at`. The run keeps its
+    /// id, its attempt and the reason it woke, records no checkpoint, and its
+    /// handler runs again from the start once it wakes. The handler must
+    /// return [`Error::Suspend`] after this succeeds.
+    ///
+    /// Use it when the handler could not start for a reason outside the task,
+    /// where a failure would spend one of the task's attempts.
+    pub async fn defer_until(&self, wake_at: DateTime<Utc>) -> Result<()> {
+        let wake_event = self
+            .inner
+            .wake_event
+            .lock()
+            .map_err(|_| Error::InvalidOptions("wake event lock poisoned".to_string()))?
+            .clone();
+        let Some(wake_event) = wake_event else {
+            return self.schedule_run(wake_at).await;
+        };
+        // schedule_run clears the run's wake event, and an event wait knows
+        // by it that it woke by its timeout. Put it back, or the wait would
+        // start its timeout again when the run wakes.
+        let run_table = quote_pg_ident(&format!(
+            "r_{}",
+            validate_queue_name(&self.inner.queue_name)?
+        ))?;
+        let mut tx = self.inner.client.pool.begin().await?;
+        sqlx::query("SELECT absurd.schedule_run($1, $2::uuid, $3)")
+            .bind(&self.inner.queue_name)
+            .bind(&self.inner.run_id)
+            .bind(wake_at)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE absurd.{run_table} SET wake_event = $2 WHERE run_id = $1::uuid"
+        )))
+        .bind(&self.inner.run_id)
+        .bind(&wake_event)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn await_event<T>(&self, event_name: &str, options: AwaitEventOptions) -> Result<T>
     where
         T: DeserializeOwned,
@@ -2478,6 +2520,94 @@ mod tests {
         assert_eq!(retry_snapshot.result::<Value>()?, Some(json!({"ok": true})));
         assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integration_deferred_run_keeps_its_id_attempt_and_event_timeout_when_database_url_is_set(
+    ) -> Result<()> {
+        let Some(pool) = optional_test_pool().await? else {
+            return Ok(());
+        };
+
+        let queue = unique_queue("rust_defer");
+        let app = Client::from_pool_with_options(
+            pool,
+            ClientOptions {
+                queue_name: queue.clone(),
+                ..ClientOptions::default()
+            },
+        )?;
+        app.create_queue(None, Default::default()).await?;
+
+        // The first execution waits for an event that never comes. The second,
+        // woken by the wait's timeout, defers itself. The third must still see
+        // the timeout.
+        let executions = Arc::new(AtomicUsize::new(0));
+        app.register_task("defer", {
+            let executions = executions.clone();
+            move |_params: Value, ctx: TaskContext| {
+                let executions = executions.clone();
+                async move {
+                    if executions.fetch_add(1, Ordering::SeqCst) == 1 {
+                        ctx.defer_until(Utc::now()).await?;
+                        return Err(Error::Suspend);
+                    }
+                    let waited = ctx
+                        .await_event::<Value>(
+                            "never-emitted",
+                            AwaitEventOptions {
+                                step_name: None,
+                                timeout: Some(Duration::from_secs(1)),
+                            },
+                        )
+                        .await;
+                    match waited {
+                        Err(Error::Timeout(_)) => Ok(json!({
+                            "run_id": ctx.run_id(),
+                            "attempt": ctx.attempt(),
+                        })),
+                        Err(error) => Err(error),
+                        Ok(_) => Err(Error::InvalidOptions("unexpected event".to_string())),
+                    }
+                }
+            }
+        })?;
+        let spawned = app
+            .spawn(
+                "defer",
+                json!({}),
+                SpawnOptions {
+                    max_attempts: Some(1),
+                    ..SpawnOptions::default()
+                },
+            )
+            .await?;
+
+        app.work_batch(WorkBatchOptions::default()).await?;
+        assert!(matches!(
+            app.fetch_task_result(&spawned.task_id, None).await?,
+            Some(TaskResultSnapshot::Sleeping)
+        ));
+        sleep(Duration::from_millis(1200)).await;
+        app.work_batch(WorkBatchOptions::default()).await?;
+        assert!(matches!(
+            app.fetch_task_result(&spawned.task_id, None).await?,
+            Some(TaskResultSnapshot::Sleeping)
+        ));
+        app.work_batch(WorkBatchOptions::default()).await?;
+
+        let snapshot = app
+            .fetch_task_result(&spawned.task_id, None)
+            .await?
+            .ok_or_else(|| Error::InvalidOptions("expected a task result".to_string()))?;
+        assert_eq!(
+            snapshot.result::<Value>()?,
+            Some(json!({ "run_id": spawned.run_id, "attempt": 1 }))
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 3);
+
+        app.drop_queue(None).await?;
         Ok(())
     }
 
