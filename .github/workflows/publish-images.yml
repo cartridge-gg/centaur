@@ -2,9 +2,7 @@ name: Publish Images
 
 on:
   push:
-    branches:
-      - main
-      - release/c7e-centaur-overlay*
+    branches: [main]
     tags: [v*]
     paths:
       - .github/workflows/publish-images.yml
@@ -287,23 +285,3 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/e2e.yml
-
-  # Auto-deploy: once the canonical release branch's base images are published,
-  # tell the c7e overlay to roll them out (it gates on the `latitude`
-  # environment). Manual pin-bump + dispatch still works as a fallback.
-  notify-overlay:
-    needs: merge
-    if: github.event_name == 'push' && github.ref == 'refs/heads/release/c7e-centaur-overlay'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Dispatch overlay deploy with the new base image sha
-        env:
-          GH_TOKEN: ${{ secrets.OVERLAY_DISPATCH_TOKEN }}
-        run: |
-          short="${GITHUB_SHA:0:7}"
-          gh api repos/cartridge-gg/agent/dispatches --method POST --input - <<EOF
-          {
-            "event_type": "base-images-published",
-            "client_payload": { "sha": "${GITHUB_SHA}", "tag": "sha-${short}", "ref": "${GITHUB_REF_NAME}" }
-          }
-          EOF
