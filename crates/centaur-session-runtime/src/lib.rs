@@ -5217,8 +5217,20 @@ impl SandboxRuntime {
         spec: SandboxSpec,
     ) -> Result<(SandboxId, centaur_sandbox_core::SandboxIoParts), SessionRuntimeError> {
         let handle = self.manager.create_running(spec).await?;
-        let io = self.manager.open_io(&handle.id).await?.into_parts();
-        Ok((handle.id, io))
+        match self.manager.open_io(&handle.id).await {
+            Ok(io) => Ok((handle.id, io.into_parts())),
+            Err(error) => {
+                // The caller gets no id to stop it with.
+                if let Err(stop_error) = self.manager.stop(&handle.id).await {
+                    warn!(
+                        sandbox_id = %handle.id.as_str(),
+                        error = %stop_error,
+                        "failed to stop a sandbox whose io did not open"
+                    );
+                }
+                Err(error.into())
+            }
+        }
     }
 
     pub async fn list_observed(&self) -> Result<Vec<ObservedSandbox>, SessionRuntimeError> {

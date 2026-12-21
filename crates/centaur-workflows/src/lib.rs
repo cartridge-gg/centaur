@@ -13,11 +13,11 @@ use absurd::{
     TaskTerminalOutcome, Worker, WorkerOptions,
 };
 use centaur_iron_control::{IronControlClient, IronControlError, PrincipalInput, slugify};
-use centaur_sandbox_core::SandboxSpec;
+use centaur_sandbox_core::{SandboxError, SandboxId, SandboxIoParts, SandboxSpec};
 use centaur_session_core::{HarnessType, MessageRole, SessionMessageInput, ThreadKey};
 use centaur_session_runtime::{
     ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SESSION_OUTPUT_LINE_EVENT,
-    SandboxRuntime, SessionRuntime,
+    SandboxRuntime, SessionRuntime, SessionRuntimeError,
 };
 use centaur_session_sqlx::PgSessionStore;
 use chrono::{DateTime, Utc};
@@ -72,6 +72,14 @@ const MAX_PYTHON_CALL_KEY_BYTES: usize = 128;
 const WORKFLOW_HOST_CLAIM_EXTENSION: Duration = Duration::from_secs(5 * 60);
 const WORKFLOW_HOST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const WORKFLOW_HOST_ERROR_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+/// Checkpoint of the failed host sandbox starts of a run since its host last
+/// started.
+const HOST_START_RETRY_CHECKPOINT: &str = "$host_start.retry";
+const HOST_START_RETRY_BASE_DELAY: Duration = Duration::from_secs(30);
+const HOST_START_RETRY_MAX_DELAY: Duration = Duration::from_secs(15 * 60);
+/// How long a run waits for a host sandbox, from its first failed start. After
+/// that a failed start fails the run and spends an attempt.
+const HOST_START_RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const WORKFLOW_RECONCILE_INTERVAL_SECS_ENV: &str = "WORKFLOW_RECONCILE_INTERVAL_SECS";
 const DEFAULT_WORKFLOW_RECONCILE_INTERVAL_SECS: u64 = 60;
 const WORKFLOW_ENABLE_MODE_ENV: &str = "WORKFLOW_ENABLE_MODE";
@@ -2944,6 +2952,13 @@ fn terminal_workflow_metric(outcome: &TaskTerminalOutcome) -> Option<(&str, &str
 fn record_terminal_workflow_outcome(outcome: TaskTerminalOutcome) {
     if let Some((queue_name, workflow_name, status)) = terminal_workflow_metric(&outcome) {
         centaur_telemetry::record_workflow_run(queue_name, workflow_name, status);
+        if matches!(outcome.state, TaskResultState::Failed) {
+            warn!(
+                workflow_name,
+                task_id = %outcome.task_id,
+                "workflow task failed: no attempt is left"
+            );
+        }
     }
 }
 
@@ -2957,6 +2972,8 @@ async fn run_centaur_workflow(
 ) -> absurd::Result<WorkflowResult> {
     let mut cleanup_guard =
         WorkflowSandboxCleanupGuard::new(session_runtime.clone(), ctx.run_id().to_owned());
+    let failure_ctx = ctx.clone();
+    let workflow_name = input.workflow_name.clone();
     let feedback = input.slack_button_feedback.take();
     let feedback_bot_id = feedback
         .as_ref()
@@ -2995,6 +3012,20 @@ async fn run_centaur_workflow(
         cleanup_guard.cleanup(reason).await;
     } else {
         cleanup_guard.disarm();
+    }
+    // A retry runs under a new run id, so name the task with the run that
+    // failed: the ids are how the two are found in the logs.
+    if let Err(error) = &result
+        && !matches!(error, absurd::Error::Suspend | absurd::Error::Cancelled)
+    {
+        warn!(
+            workflow_name,
+            task_id = failure_ctx.task_id(),
+            run_id = failure_ctx.run_id(),
+            attempt = failure_ctx.attempt(),
+            %error,
+            "workflow run failed"
+        );
     }
     result
 }
@@ -3233,7 +3264,8 @@ async fn run_python_workflow_host_in_sandbox(
         .env("WORKFLOW_RUN_ID", ctx.run_id())
         .env("WORKFLOW_TASK_ID", ctx.task_id())
         .env("WORKFLOW_NAME", input.workflow_name.clone());
-    let (sandbox_id, io) = sandbox.runtime.create_running_io(spec).await?;
+    let (sandbox_id, io) =
+        start_workflow_host_sandbox(&sandbox.runtime, spec, &ctx, &input.workflow_name).await?;
     let mut stdin = io.stdin;
     let stderr_task = tokio::spawn(async move {
         let _guard = io.guard;
@@ -3260,6 +3292,164 @@ async fn run_python_workflow_host_in_sandbox(
         warn!(sandbox_id = %sandbox_id.as_str(), %error, "failed to stop workflow host sandbox");
     }
     result
+}
+
+/// The failed host sandbox starts of a run since its host last started.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct HostStartRetry {
+    failures: u32,
+    first_failed_at: DateTime<Utc>,
+}
+
+/// What a run does after its host sandbox did not start.
+#[derive(Debug, PartialEq)]
+enum HostStartFailure {
+    /// Sleep until `wake_at`, then start the host again in the same run.
+    Retry {
+        retry: HostStartRetry,
+        wake_at: DateTime<Utc>,
+    },
+    /// Fail the run: it has waited for a host for the whole retry window.
+    GiveUp { retry: HostStartRetry },
+}
+
+fn host_start_retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    HOST_START_RETRY_BASE_DELAY
+        .saturating_mul(1 << doublings)
+        .min(HOST_START_RETRY_MAX_DELAY)
+}
+
+fn plan_host_start_failure(
+    previous: Option<HostStartRetry>,
+    now: DateTime<Utc>,
+) -> HostStartFailure {
+    let retry = match previous {
+        Some(previous) => HostStartRetry {
+            failures: previous.failures.saturating_add(1),
+            first_failed_at: previous.first_failed_at,
+        },
+        None => HostStartRetry {
+            failures: 1,
+            first_failed_at: now,
+        },
+    };
+    let waited = (now - retry.first_failed_at).to_std().unwrap_or_default();
+    if waited >= HOST_START_RETRY_WINDOW {
+        return HostStartFailure::GiveUp { retry };
+    }
+    let wake_at = now + host_start_retry_delay(retry.failures);
+    HostStartFailure::Retry { retry, wake_at }
+}
+
+/// Whether the same spec can start a host sandbox later: the sandbox backend
+/// refused or lost this start, and the spec is not what it refused.
+fn host_start_can_be_retried(error: &SessionRuntimeError) -> bool {
+    match error {
+        SessionRuntimeError::Sandbox(error) => !matches!(
+            error,
+            SandboxError::InvalidSpec(_) | SandboxError::Unsupported { .. }
+        ),
+        _ => false,
+    }
+}
+
+async fn read_host_start_retry(ctx: &TaskContext) -> Option<HostStartRetry> {
+    match ctx.begin_step::<Value>(HOST_START_RETRY_CHECKPOINT).await {
+        Ok(handle) => handle
+            .state
+            .and_then(|state| serde_json::from_value(state).ok()),
+        Err(error) => {
+            warn!(
+                task_id = ctx.task_id(),
+                run_id = ctx.run_id(),
+                %error,
+                "failed to read the host start retry checkpoint"
+            );
+            None
+        }
+    }
+}
+
+async fn write_host_start_retry(
+    ctx: &TaskContext,
+    retry: Option<&HostStartRetry>,
+) -> absurd::Result<()> {
+    let handle = StepHandle::<Value> {
+        name: HOST_START_RETRY_CHECKPOINT.to_owned(),
+        checkpoint_name: HOST_START_RETRY_CHECKPOINT.to_owned(),
+        done: false,
+        state: None,
+    };
+    ctx.complete_step(handle, serde_json::to_value(retry)?)
+        .await?;
+    Ok(())
+}
+
+/// Starts the host sandbox of a run.
+///
+/// A start that the sandbox backend refuses or loses puts the run back to
+/// sleep with a backoff, under the same run id, instead of failing it. A
+/// failed run spends one of the task's attempts, so a task that wakes while
+/// no sandbox can start would spend them all and end before the outage does.
+/// After [`HOST_START_RETRY_WINDOW`] without a host the failure is returned
+/// and the run fails as any other.
+async fn start_workflow_host_sandbox(
+    runtime: &SandboxRuntime,
+    spec: SandboxSpec,
+    ctx: &TaskContext,
+    workflow_name: &str,
+) -> Result<(SandboxId, SandboxIoParts), WorkflowRuntimeError> {
+    let previous = read_host_start_retry(ctx).await;
+    let error = match runtime.create_running_io(spec).await {
+        Ok(started) => {
+            if previous.is_some()
+                && let Err(error) = write_host_start_retry(ctx, None).await
+            {
+                // A count that stays only shortens the next retry window.
+                warn!(
+                    workflow_name,
+                    task_id = ctx.task_id(),
+                    run_id = ctx.run_id(),
+                    %error,
+                    "failed to clear the host start retry checkpoint"
+                );
+            }
+            return Ok(started);
+        }
+        Err(error) => error,
+    };
+    if !host_start_can_be_retried(&error) {
+        return Err(error.into());
+    }
+    match plan_host_start_failure(previous, Utc::now()) {
+        HostStartFailure::GiveUp { retry } => {
+            tracing::error!(
+                workflow_name,
+                task_id = ctx.task_id(),
+                run_id = ctx.run_id(),
+                failures = retry.failures,
+                first_failed_at = %retry.first_failed_at.to_rfc3339(),
+                %error,
+                "workflow host sandbox did not start within the retry window; failing the run"
+            );
+            Err(error.into())
+        }
+        HostStartFailure::Retry { retry, wake_at } => {
+            write_host_start_retry(ctx, Some(&retry)).await?;
+            ctx.defer_until(wake_at).await?;
+            warn!(
+                workflow_name,
+                task_id = ctx.task_id(),
+                run_id = ctx.run_id(),
+                failures = retry.failures,
+                wake_at = %wake_at.to_rfc3339(),
+                %error,
+                "workflow host sandbox did not start; the run sleeps and starts it again"
+            );
+            Err(WorkflowRuntimeError::Suspend)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6221,17 +6411,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reconcile_schedule_ticks_handles_cron_change_revert_disable_and_concurrency()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// A pool on the test database with Absurd installed, or `None` when no
+    /// test database is configured.
+    async fn absurd_test_pool() -> Result<Option<sqlx::PgPool>, Box<dyn std::error::Error>> {
+        // One install at a time: the tests of this crate share the database.
+        static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         let Ok(url) = std::env::var("SESSION_SQLX_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL"))
             .or_else(|_| std::env::var("ABSURD_TEST_DATABASE_URL"))
         else {
-            eprintln!("skipping schedule reconcile DB test: set SESSION_SQLX_TEST_DATABASE_URL");
-            return Ok(());
+            return Ok(None);
         };
         let pool = sqlx::PgPool::connect(&url).await?;
+        let _install = INSTALL.lock().await;
         let installed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'absurd')",
         )
@@ -6244,6 +6437,16 @@ mod tests {
             .execute(&pool)
             .await?;
         }
+        Ok(Some(pool))
+    }
+
+    #[tokio::test]
+    async fn reconcile_schedule_ticks_handles_cron_change_revert_disable_and_concurrency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(pool) = absurd_test_pool().await? else {
+            eprintln!("skipping schedule reconcile DB test: set SESSION_SQLX_TEST_DATABASE_URL");
+            return Ok(());
+        };
         let client = Client::from_pool_with_options(
             pool,
             ClientOptions {
@@ -7015,6 +7218,359 @@ mod tests {
 
         let failed: absurd::Result<WorkflowResult> = Err(absurd::Error::Timeout("boom".to_owned()));
         assert_eq!(workflow_cleanup_reason(&failed), Some("workflow_failed"));
+    }
+
+    #[test]
+    fn host_start_retry_delay_doubles_up_to_its_cap() {
+        assert_eq!(host_start_retry_delay(1), Duration::from_secs(30));
+        assert_eq!(host_start_retry_delay(2), Duration::from_secs(60));
+        assert_eq!(host_start_retry_delay(5), Duration::from_secs(480));
+        assert_eq!(host_start_retry_delay(6), HOST_START_RETRY_MAX_DELAY);
+        assert_eq!(host_start_retry_delay(u32::MAX), HOST_START_RETRY_MAX_DELAY);
+    }
+
+    #[test]
+    fn a_failed_host_start_is_retried_until_the_window_ends() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+
+        assert_eq!(
+            plan_host_start_failure(None, now),
+            HostStartFailure::Retry {
+                retry: HostStartRetry {
+                    failures: 1,
+                    first_failed_at: now,
+                },
+                wake_at: now + Duration::from_secs(30),
+            }
+        );
+
+        // The window is counted from the first failure, not from the latest.
+        let first_failed_at = now - (HOST_START_RETRY_WINDOW - Duration::from_secs(1));
+        assert_eq!(
+            plan_host_start_failure(
+                Some(HostStartRetry {
+                    failures: 40,
+                    first_failed_at,
+                }),
+                now,
+            ),
+            HostStartFailure::Retry {
+                retry: HostStartRetry {
+                    failures: 41,
+                    first_failed_at,
+                },
+                wake_at: now + HOST_START_RETRY_MAX_DELAY,
+            }
+        );
+
+        let first_failed_at = now - HOST_START_RETRY_WINDOW;
+        assert_eq!(
+            plan_host_start_failure(
+                Some(HostStartRetry {
+                    failures: 40,
+                    first_failed_at,
+                }),
+                now,
+            ),
+            HostStartFailure::GiveUp {
+                retry: HostStartRetry {
+                    failures: 41,
+                    first_failed_at,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_host_start_that_the_spec_causes_is_not_retried() {
+        let sandbox = |error| SessionRuntimeError::Sandbox(error);
+        assert!(host_start_can_be_retried(&sandbox(SandboxError::NotReady(
+            "did not become running before timeout".to_owned()
+        ))));
+        assert!(host_start_can_be_retried(&sandbox(SandboxError::backend(
+            "create sandbox"
+        ))));
+        assert!(host_start_can_be_retried(&sandbox(SandboxError::io(
+            "attach"
+        ))));
+        assert!(!host_start_can_be_retried(&sandbox(
+            SandboxError::InvalidSpec("no image".to_owned())
+        )));
+        assert!(!host_start_can_be_retried(&sandbox(
+            SandboxError::Unsupported {
+                backend: "test",
+                operation: "create",
+            }
+        )));
+    }
+
+    /// A backend whose sandboxes start only while it is up.
+    #[derive(Default)]
+    struct HostStartBackend {
+        up: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl centaur_sandbox_core::SandboxBackend for HostStartBackend {
+        fn name(&self) -> &'static str {
+            "host-start-test"
+        }
+
+        async fn create(
+            &self,
+            _spec: SandboxSpec,
+        ) -> centaur_sandbox_core::SandboxResult<centaur_sandbox_core::SandboxHandle> {
+            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(centaur_sandbox_core::SandboxHandle::new(
+                    "host-1",
+                    self.name(),
+                ))
+            } else {
+                Err(SandboxError::NotReady(
+                    "sandbox host-1 did not become running before timeout".to_owned(),
+                ))
+            }
+        }
+
+        async fn open_io(
+            &self,
+            _id: &SandboxId,
+        ) -> centaur_sandbox_core::SandboxResult<centaur_sandbox_core::SandboxIo> {
+            Ok(centaur_sandbox_core::SandboxIo::new(
+                Box::pin(tokio::io::sink()),
+                Box::pin(tokio::io::empty()),
+                Box::pin(tokio::io::empty()),
+            ))
+        }
+
+        async fn status(
+            &self,
+            _id: &SandboxId,
+        ) -> centaur_sandbox_core::SandboxResult<centaur_sandbox_core::SandboxStatus> {
+            Ok(centaur_sandbox_core::SandboxStatus::Running)
+        }
+
+        async fn observe(
+            &self,
+            _id: &SandboxId,
+        ) -> centaur_sandbox_core::SandboxResult<centaur_sandbox_core::ObservedSandbox> {
+            Err(SandboxError::backend("unused by the host start tests"))
+        }
+
+        async fn list_observed(
+            &self,
+        ) -> centaur_sandbox_core::SandboxResult<Vec<centaur_sandbox_core::ObservedSandbox>>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn stop(&self, _id: &SandboxId) -> centaur_sandbox_core::SandboxResult<()> {
+            Ok(())
+        }
+
+        async fn pause(&self, _id: &SandboxId) -> centaur_sandbox_core::SandboxResult<()> {
+            Ok(())
+        }
+
+        async fn resume(&self, _id: &SandboxId) -> centaur_sandbox_core::SandboxResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A queue of its own with one task, `host_start`, that starts a host
+    /// sandbox on `backend`. `seed` is the retry checkpoint the task writes
+    /// before it starts the host.
+    async fn host_start_queue(
+        pool: &sqlx::PgPool,
+        backend: Arc<HostStartBackend>,
+        seed: Option<HostStartRetry>,
+    ) -> Result<Client, Box<dyn std::error::Error>> {
+        let queue = format!("host_start_{}", uuid::Uuid::new_v4().simple());
+        let client = Client::from_pool_with_options(
+            pool.clone(),
+            ClientOptions {
+                queue_name: queue.clone(),
+                ..ClientOptions::default()
+            },
+        )?;
+        client
+            .create_queue(Some(&queue), CreateQueueOptions::default())
+            .await?;
+        let runtime = SandboxRuntime::backend(backend, SandboxSpec::new("host"));
+        client.register_task("host_start", move |_input: Value, ctx: TaskContext| {
+            let runtime = runtime.clone();
+            let seed = seed.clone();
+            async move {
+                if seed.is_some() {
+                    write_host_start_retry(&ctx, seed.as_ref()).await?;
+                }
+                let (sandbox_id, _io) = start_workflow_host_sandbox(
+                    &runtime,
+                    SandboxSpec::new("host"),
+                    &ctx,
+                    "example",
+                )
+                .await
+                .map_err(absurd_error)?;
+                Ok(json!({ "sandbox_id": sandbox_id.as_str() }))
+            }
+        })?;
+        Ok(client)
+    }
+
+    /// The task's state, each of its runs as `run_id:state`, and the seconds
+    /// until its latest run is due.
+    async fn host_start_task_state(
+        client: &Client,
+        task_id: &str,
+    ) -> Result<(String, Vec<String>, f64), sqlx::Error> {
+        let queue = client.queue_name();
+        let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select state from absurd.t_{queue} where task_id = $1::uuid"
+        )))
+        .bind(task_id)
+        .fetch_one(client.pool())
+        .await?;
+        let runs: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select run_id::text || ':' || state from absurd.r_{queue}
+             where task_id = $1::uuid order by attempt"
+        )))
+        .bind(task_id)
+        .fetch_all(client.pool())
+        .await?;
+        let due_in: f64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select extract(epoch from (available_at - absurd.current_time()))::float8
+             from absurd.r_{queue} where task_id = $1::uuid order by attempt desc limit 1"
+        )))
+        .bind(task_id)
+        .fetch_one(client.pool())
+        .await?;
+        Ok((state, runs, due_in))
+    }
+
+    async fn host_start_checkpoint(client: &Client, task_id: &str) -> Result<Value, sqlx::Error> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select state from absurd.c_{} where task_id = $1::uuid and checkpoint_name = $2",
+            client.queue_name()
+        )))
+        .bind(task_id)
+        .bind(HOST_START_RETRY_CHECKPOINT)
+        .fetch_one(client.pool())
+        .await
+    }
+
+    /// Makes the sleeping run of a task due and lets a worker claim it.
+    async fn wake_and_work(
+        client: &Client,
+        task_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update absurd.r_{} set available_at = absurd.current_time()
+             where task_id = $1::uuid and state = 'sleeping'",
+            client.queue_name()
+        )))
+        .bind(task_id)
+        .execute(client.pool())
+        .await?;
+        client
+            .work_batch(absurd::WorkBatchOptions::default())
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_host_sandbox_does_not_start_sleeps_and_keeps_its_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(pool) = absurd_test_pool().await? else {
+            eprintln!("skipping host start retry DB test: set SESSION_SQLX_TEST_DATABASE_URL");
+            return Ok(());
+        };
+        let backend = Arc::new(HostStartBackend::default());
+        let client = host_start_queue(&pool, backend.clone(), None).await?;
+        // One attempt: a failed start that fails the run ends the task.
+        let spawned = client
+            .spawn(
+                "host_start",
+                json!({}),
+                SpawnOptions {
+                    max_attempts: Some(1),
+                    ..SpawnOptions::default()
+                },
+            )
+            .await?;
+        let only_run = |state: &str| vec![format!("{}:{state}", spawned.run_id)];
+
+        client
+            .work_batch(absurd::WorkBatchOptions::default())
+            .await?;
+        let (task, runs, due_in) = host_start_task_state(&client, &spawned.task_id).await?;
+        assert_eq!(task, "sleeping");
+        assert_eq!(runs, only_run("sleeping"));
+        assert!((20.0..=30.0).contains(&due_in), "due in {due_in}s");
+        assert_eq!(
+            host_start_checkpoint(&client, &spawned.task_id).await?["failures"],
+            json!(1)
+        );
+
+        // Still no host: the same run sleeps again, for longer.
+        wake_and_work(&client, &spawned.task_id).await?;
+        let (task, runs, due_in) = host_start_task_state(&client, &spawned.task_id).await?;
+        assert_eq!(task, "sleeping");
+        assert_eq!(runs, only_run("sleeping"));
+        assert!((50.0..=60.0).contains(&due_in), "due in {due_in}s");
+        assert_eq!(
+            host_start_checkpoint(&client, &spawned.task_id).await?["failures"],
+            json!(2)
+        );
+
+        // The host starts: the run goes on under its id and the count is gone.
+        backend.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        wake_and_work(&client, &spawned.task_id).await?;
+        let (task, runs, _) = host_start_task_state(&client, &spawned.task_id).await?;
+        assert_eq!(task, "completed");
+        assert_eq!(runs, only_run("completed"));
+        assert_eq!(
+            host_start_checkpoint(&client, &spawned.task_id).await?,
+            Value::Null
+        );
+
+        client.drop_queue(None).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_that_waited_the_whole_window_for_a_host_sandbox_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(pool) = absurd_test_pool().await? else {
+            eprintln!("skipping host start retry DB test: set SESSION_SQLX_TEST_DATABASE_URL");
+            return Ok(());
+        };
+        let seed = HostStartRetry {
+            failures: 40,
+            first_failed_at: Utc::now() - HOST_START_RETRY_WINDOW,
+        };
+        let client =
+            host_start_queue(&pool, Arc::new(HostStartBackend::default()), Some(seed)).await?;
+        let spawned = client
+            .spawn(
+                "host_start",
+                json!({}),
+                SpawnOptions {
+                    max_attempts: Some(1),
+                    ..SpawnOptions::default()
+                },
+            )
+            .await?;
+
+        client
+            .work_batch(absurd::WorkBatchOptions::default())
+            .await?;
+        let (task, runs, _) = host_start_task_state(&client, &spawned.task_id).await?;
+        assert_eq!(task, "failed");
+        assert_eq!(runs, vec![format!("{}:failed", spawned.run_id)]);
+
+        client.drop_queue(None).await?;
+        Ok(())
     }
 
     #[test]

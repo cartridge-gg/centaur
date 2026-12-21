@@ -117,6 +117,15 @@ agent turn runs as. Schedules, webhooks, and child workflows are not affected.
 The handler may re-execute after a restart. Put external side effects behind
 `ctx.step(...)` so completed work is not repeated.
 
+A run that fails is tried again under a new run id, up to the task's
+`max_attempts` (5 by default). A workflow-host sandbox that does not start is
+not such a failure: the cluster has no room for it, a quota refuses it, or the
+sandbox backend does not answer. The run goes back to sleep and starts its host
+again, first after 30 seconds and then after up to 15 minutes. It keeps its run
+id and its attempts. After 24 hours without a host the run fails like any other
+run. A start that the sandbox spec itself causes to fail is never retried this
+way.
+
 Centaur keys an agent turn, an agent batch, and a `ctx.post_to_slack(...)`
 message by the place the handler calls it from: the enclosing step and the
 call's position in that step, or its position among the calls outside any step.
