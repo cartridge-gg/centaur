@@ -85,17 +85,6 @@ export const API_CLIENT_SCOPES = ["sessions:read", "sessions:write"] as const;
 
 /** The scope `workflows:run:<workflow_name>` lets a client start that workflow and read the runs that it started. */
 export const API_CLIENT_WORKFLOW_SCOPE_PREFIX = "workflows:run:";
-/** The same rule as the Console API: ASCII letters, digits, `_`, `-` and `.`, at most 128 characters. */
-const WORKFLOW_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
-
-/** The workflow names in a text entry: one name on each line, or names with commas or spaces between them. */
-export function parseWorkflowNames(text: string): string[] {
-  return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
-}
-
-export function invalidWorkflowNames(names: string[]): string[] {
-  return names.filter((name) => !WORKFLOW_NAME.test(name));
-}
 
 /** The workflow names that the scopes of a client name. */
 export function workflowNamesOf(scopes: string[]): string[] {
@@ -109,6 +98,31 @@ export function apiClientScopes(sessionScopes: string[], workflowNames: string[]
   return [
     ...sessionScopes.filter((scope) => !scope.startsWith(API_CLIENT_WORKFLOW_SCOPE_PREFIX)),
     ...workflowNames.map((name) => `${API_CLIENT_WORKFLOW_SCOPE_PREFIX}${name}`),
+  ];
+}
+
+export interface WorkflowOption {
+  name: string;
+  /**
+   * False for a name that the client has but that is not a registered workflow.
+   * Absent while the registered workflows are not known.
+   */
+  registered?: boolean;
+}
+
+/**
+ * The rows of the workflow select: each name of the client that is not
+ * registered, then each registered workflow. A name that is not registered
+ * stays in the list, at its start, so an admin sees it and can remove it.
+ * Without the registered workflows, the rows are the names of the client only.
+ */
+export function workflowOptions(registered: string[] | undefined, clientNames: string[]): WorkflowOption[] {
+  const sorted = (names: string[]) => [...new Set(names)].sort();
+  if (!registered) return sorted(clientNames).map((name) => ({ name }));
+  const known = new Set(registered);
+  return [
+    ...sorted(clientNames.filter((name) => !known.has(name))).map((name) => ({ name, registered: false })),
+    ...sorted(registered).map((name) => ({ name, registered: true })),
   ];
 }
 
@@ -155,6 +169,15 @@ export function useApiClient(id: string) {
   return useSuspenseQuery({
     queryKey: clientKey(id),
     queryFn: ({ signal }) => api.get<DataEnvelope<ApiClient>>(`${clientsBase}/${id}`, undefined, signal),
+    select: (body) => body.data,
+  });
+}
+
+/** The names of the registered workflows, in sorted order: the workflows that an admin can select for a client. */
+export function useRegisteredWorkflows() {
+  return useQuery({
+    queryKey: adminKeys.list({ resource: "api_client_workflows" }),
+    queryFn: ({ signal }) => api.get<DataEnvelope<string[]>>(`${clientsBase}/workflows`, undefined, signal),
     select: (body) => body.data,
   });
 }

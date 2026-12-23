@@ -26,6 +26,7 @@ When disabled, these paths fall through to the rest of api-rs exactly as before.
 | `static_files.rs` | Static mount: the SPA shell, `/spa/assets/*`, and root public files. No session or DB access. |
 | `pages.rs` | Server-rendered `/login`, `/pending`, `/logout`. |
 | `tests_db.rs` | DB-backed integration tests for the shipped routers. |
+| `api_client_workflow_tests_db.rs` | DB-backed tests for the workflow scope of an API client, and for the route that lists the registered workflows. |
 
 `console_session.rs` (one level up) owns `ConsoleSessionConfig` and the
 `/me`/`/session` shell endpoints. `mod.rs`, `sandbox.rs`, and `guard.rs` share

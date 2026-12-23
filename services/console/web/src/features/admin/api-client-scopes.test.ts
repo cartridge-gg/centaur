@@ -1,23 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { apiClientScopes, invalidWorkflowNames, parseWorkflowNames, workflowNamesOf } from "./api";
+import { apiClientScopes, workflowNamesOf, workflowOptions } from "./api";
 
 describe("API client workflow scopes", () => {
-  it("reads one workflow name from each line, comma or space, without duplicates", () => {
-    expect(parseWorkflowNames(" nightly_report\nweekly-report, nightly_report  monthly.report\n")).toEqual([
-      "nightly_report",
-      "weekly-report",
-      "monthly.report",
-    ]);
-    expect(parseWorkflowNames("  \n")).toEqual([]);
-  });
-
-  it("refuses a name that the Console API refuses", () => {
-    expect(invalidWorkflowNames(["nightly_report", "weekly-report.v2", "a".repeat(128)])).toEqual([]);
-    const refused = ["*", "nightly:report", "nightly/report", "rapport_été", "a".repeat(129)];
-    expect(invalidWorkflowNames(refused)).toEqual(refused);
-  });
-
   it("sends the session scopes and one workflow scope for each name", () => {
     expect(apiClientScopes(["sessions:read"], ["nightly_report", "weekly_report"])).toEqual([
       "sessions:read",
@@ -26,7 +11,7 @@ describe("API client workflow scopes", () => {
     ]);
     // A client can have a workflow scope and no session scope.
     expect(apiClientScopes([], ["nightly_report"])).toEqual(["workflows:run:nightly_report"]);
-    // An emptied text entry removes each workflow scope.
+    // With no selected workflow, each workflow scope goes.
     expect(apiClientScopes(["sessions:write", "workflows:run:old"], [])).toEqual(["sessions:write"]);
   });
 
@@ -34,5 +19,33 @@ describe("API client workflow scopes", () => {
     const stored = ["sessions:read", "sessions:write", "workflows:run:nightly_report"];
     expect(workflowNamesOf(stored)).toEqual(["nightly_report"]);
     expect(apiClientScopes(stored, workflowNamesOf(stored))).toEqual(stored);
+  });
+});
+
+describe("the rows of the workflow select", () => {
+  it("lists each registered workflow in sorted order", () => {
+    expect(workflowOptions(["weekly_report", "nightly_report"], [])).toEqual([
+      { name: "nightly_report", registered: true },
+      { name: "weekly_report", registered: true },
+    ]);
+    expect(workflowOptions([], [])).toEqual([]);
+  });
+
+  it("keeps a name of the client that is not registered, with a mark, at the start of the list", () => {
+    expect(workflowOptions(["nightly_report", "weekly_report"], ["old_report", "nightly_report", "old_report"])).toEqual([
+      { name: "old_report", registered: false },
+      { name: "nightly_report", registered: true },
+      { name: "weekly_report", registered: true },
+    ]);
+    // With no registered workflow, each name of the client has the mark.
+    expect(workflowOptions([], ["nightly_report"])).toEqual([{ name: "nightly_report", registered: false }]);
+  });
+
+  it("lists only the names of the client, with no mark, while the registered workflows are not known", () => {
+    expect(workflowOptions(undefined, ["weekly_report", "nightly_report"])).toEqual([
+      { name: "nightly_report" },
+      { name: "weekly_report" },
+    ]);
+    expect(workflowOptions(undefined, [])).toEqual([]);
   });
 });

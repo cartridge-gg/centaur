@@ -4,34 +4,30 @@ import { Controller, useForm } from "react-hook-form";
 import { Link } from "react-router";
 import { z } from "zod";
 
-import { FormSection, TextareaField, TextField } from "@/components/form/fields";
+import { ErrorAlert } from "@/components/alerts";
+import { FormSection, TextField } from "@/components/form/fields";
 import { applyApiErrors, FormErrorSummary } from "@/components/form/form-errors";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { errorMessage } from "@/lib/api";
 
 import {
   API_CLIENT_SCOPES,
   API_CLIENT_WORKFLOW_SCOPE_PREFIX,
   type ApiClientInput,
   apiClientScopes,
-  invalidWorkflowNames,
-  parseWorkflowNames,
+  useRegisteredWorkflows,
   workflowNamesOf,
+  workflowOptions,
 } from "../api";
 
 const schema = z.object({
   name: z.string().trim().min(1, "can't be blank"),
   principal: z.string().trim(),
   scopes: z.array(z.string()),
-  workflows: z.string().superRefine((text, ctx) => {
-    const invalid = invalidWorkflowNames(parseWorkflowNames(text));
-    if (invalid.length > 0) {
-      ctx.addIssue({
-        code: "custom",
-        message: `contains invalid workflow names: ${invalid.join(", ")}. Use only letters, digits, "_", "-" and ".".`,
-      });
-    }
-  }),
+  /** The names of the workflows that the client can start. */
+  workflows: z.array(z.string()),
 });
 
 type Values = z.infer<typeof schema>;
@@ -47,13 +43,16 @@ interface ApiClientFormProps {
 }
 
 export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientFormProps) {
+  // The names that the client has now. They stay in the select, also after an
+  // admin clears one, so the admin can select it again before the save.
+  const [clientWorkflows] = useState(() => workflowNamesOf(defaults.scopes));
   const form = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
       name: defaults.name,
       principal: "",
       scopes: defaults.scopes.filter((scope) => !scope.startsWith(API_CLIENT_WORKFLOW_SCOPE_PREFIX)),
-      workflows: workflowNamesOf(defaults.scopes).join("\n"),
+      workflows: clientWorkflows,
     },
   });
 
@@ -65,7 +64,7 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
     try {
       await onSubmit({
         name: values.name,
-        scopes: apiClientScopes(values.scopes, parseWorkflowNames(values.workflows)),
+        scopes: apiClientScopes(values.scopes, values.workflows),
         ...(mode === "new" && values.principal ? { principal: values.principal } : {}),
       });
     } catch (caught) {
@@ -134,13 +133,12 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
         </FormSection>
 
         <FormSection title="Workflows">
-          <TextareaField
+          <Controller
             control={form.control}
             name="workflows"
-            label="Workflows that the client can start"
-            placeholder="nightly_report"
-            rows={3}
-            hint="One workflow name on each line. The client can start these workflows and read the runs that it started. It cannot read other runs or use other workflow routes. Leave this empty to allow no workflow."
+            render={({ field }) => (
+              <WorkflowSelect clientWorkflows={clientWorkflows} selected={field.value} onChange={field.onChange} />
+            )}
           />
         </FormSection>
 
@@ -153,6 +151,88 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
           </Button>
         </div>
       </form>
+    </>
+  );
+}
+
+/**
+ * The workflows that the client can start: one checkbox for each registered
+ * workflow. A name that the client has but that is not registered stays at the
+ * start of the list, with a mark. If the registered workflows do not load, the
+ * list has only the names of the client, so an admin can remove a name but
+ * cannot add one.
+ */
+function WorkflowSelect({
+  clientWorkflows,
+  selected,
+  onChange,
+}: {
+  clientWorkflows: string[];
+  selected: string[];
+  onChange: (names: string[]) => void;
+}) {
+  const registered = useRegisteredWorkflows();
+  const options = workflowOptions(registered.data, [...clientWorkflows, ...selected]);
+  const hasUnregistered = options.some((option) => option.registered === false);
+
+  return (
+    <>
+      {registered.isError && (
+        <ErrorAlert className="mb-4">
+          <p>
+            The list of registered workflows did not load: {errorMessage(registered.error)}. You can remove a workflow
+            from this client, but you cannot add one.
+          </p>
+          <Button type="button" variant="secondary" size="sm" className="mt-2" onClick={() => void registered.refetch()}>
+            Try again
+          </Button>
+        </ErrorAlert>
+      )}
+      {registered.isPending && (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">
+          Loading the registered workflows…
+        </p>
+      )}
+      {registered.isSuccess && options.length === 0 && (
+        <p className="text-sm text-muted-foreground">No workflow is registered.</p>
+      )}
+      {options.length > 0 && (
+        // The padding keeps the focus ring of a checkbox inside the scroll box.
+        <fieldset
+          className="-m-1 grid max-h-72 gap-3 overflow-y-auto p-1 sm:grid-cols-2"
+          aria-describedby="api-client-workflows-hint"
+        >
+          <legend className="sr-only">Workflows that the client can start</legend>
+          {options.map((option) => {
+            const id = `api-client-workflow-${option.name}`;
+            return (
+              <div key={option.name} className="flex min-w-0 items-center gap-2">
+                <Checkbox
+                  id={id}
+                  checked={selected.includes(option.name)}
+                  onCheckedChange={(checked) =>
+                    onChange(
+                      options
+                        .map((other) => other.name)
+                        .filter((name) => (name === option.name ? checked === true : selected.includes(name))),
+                    )
+                  }
+                />
+                <label htmlFor={id} title={option.name} className="min-w-0 cursor-pointer truncate font-mono text-sm">
+                  {option.name}
+                </label>
+                {option.registered === false && <Badge variant="outline">not registered</Badge>}
+              </div>
+            );
+          })}
+        </fieldset>
+      )}
+      <p id="api-client-workflows-hint" className="mt-3 text-xs text-muted-foreground">
+        The client can start the selected workflows and read the runs that it started. It cannot read other runs or use
+        other workflow routes.
+        {hasUnregistered &&
+          " The mark “not registered” means that this deployment has no workflow with that name. To remove the name from the client, clear its checkbox."}
+      </p>
     </>
   );
 }

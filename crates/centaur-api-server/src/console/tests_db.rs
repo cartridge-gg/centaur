@@ -1742,6 +1742,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
         "WORKFLOW_DIRS",
         "WORKFLOW_ENABLE_MODE",
         "WORKFLOW_RECONCILE_INTERVAL_SECS",
+        "CENTAUR_CONSOLE_API_CLIENTS_ENABLED",
     ];
     let saved: Vec<_> = names
         .iter()
@@ -1754,6 +1755,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
         std::env::set_var("WORKFLOW_DIRS", &workflows_dir);
         std::env::set_var("WORKFLOW_ENABLE_MODE", "all");
         std::env::set_var("WORKFLOW_RECONCILE_INTERVAL_SECS", "0");
+        std::env::set_var("CENTAUR_CONSOLE_API_CLIENTS_ENABLED", "true");
     }
 
     let store = PgSessionStore::new(fixture.pool.clone());
@@ -1763,7 +1765,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
         TestRegistrar,
     );
     // Workflow discovery runs in its own service; answer startup discovery with
-    // an empty catalog so the runtime comes up without one.
+    // 2 workflows that have no schedule, so the runtime comes up without one.
     let discovery_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let discovery_url = format!("http://{}", discovery_listener.local_addr().unwrap());
     let discovery_server = tokio::spawn(async move {
@@ -1773,7 +1775,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             };
             let mut buffer = vec![0u8; 16 * 1024];
             let _ = stream.read(&mut buffer).await;
-            let body = r#"{"workflows":[]}"#;
+            let body = r#"{"workflows":[{"workflow_name":"weekly_report","source_path":"weekly_report.py"},{"workflow_name":"nightly_report","source_path":"nightly_report.py"}]}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -1827,6 +1829,16 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
     .await;
     let me_cookie = cookie(&response).unwrap_or_else(|| signed_in_cookie.clone());
     let _me = json_body(response).await;
+
+    // The list of registered workflows needs a workflow runtime, so its test
+    // runs here.
+    super::api_client_workflow_tests_db::check_the_registered_workflows_route(
+        &app,
+        &fixture.pool,
+        fixture.admin,
+        &me_cookie,
+    )
+    .await;
 
     let workflow_name = fixture.name("force-start");
     let response = send(

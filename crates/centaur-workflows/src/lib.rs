@@ -118,6 +118,7 @@ struct WorkflowRuntimeInner {
     starter_registry: Arc<RwLock<WorkflowStarters>>,
     default_harness: HarnessType,
     sandbox_startable: Arc<RwLock<BTreeSet<String>>>,
+    workflow_names: Arc<RwLock<BTreeSet<String>>>,
 }
 
 /// API caller classes each workflow allows to start it, from
@@ -803,6 +804,7 @@ impl WorkflowRuntime {
             &discovery,
             &enablement,
         )));
+        let workflow_names = Arc::new(RwLock::new(build_workflow_names(&discovery, &enablement)));
 
         let task_session_runtime = session_runtime.clone();
         let task_workflow_host_sandbox = workflow_host_sandbox.clone();
@@ -898,6 +900,7 @@ impl WorkflowRuntime {
                     schedules: schedule_registry.clone(),
                     starters: starter_registry.clone(),
                     sandbox_startable: sandbox_startable.clone(),
+                    workflow_names: workflow_names.clone(),
                 },
                 workflow_host_sandbox.clone(),
                 workflow_discovery,
@@ -916,6 +919,7 @@ impl WorkflowRuntime {
                 starter_registry,
                 default_harness,
                 sandbox_startable,
+                workflow_names,
             }),
         })
     }
@@ -963,6 +967,18 @@ impl WorkflowRuntime {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(workflow_name.trim())
+    }
+
+    /// The names of the enabled workflows that discovery found, in sorted
+    /// order. Refreshed with the rest of the discovery metadata.
+    pub fn workflow_names(&self) -> Vec<String> {
+        self.inner
+            .workflow_names
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     async fn spawn_run(
@@ -1222,6 +1238,31 @@ fn build_sandbox_startable(
         .filter(|workflow_name| enablement.is_enabled(workflow_name))
         .cloned()
         .collect()
+}
+
+/// The names of the enabled workflows.
+fn build_workflow_names(
+    discovery: &PythonWorkflowMetadata,
+    enablement: &WorkflowEnablement,
+) -> BTreeSet<String> {
+    discovery
+        .workflow_names
+        .iter()
+        .filter(|workflow_name| enablement.is_enabled(workflow_name))
+        .cloned()
+        .collect()
+}
+
+/// Replaces the names of the enabled workflows with those of a new discovery.
+fn replace_workflow_names(
+    registry: &RwLock<BTreeSet<String>>,
+    discovery: &PythonWorkflowMetadata,
+    enablement: &WorkflowEnablement,
+) {
+    *registry
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        build_workflow_names(discovery, enablement);
 }
 
 fn build_webhook_registry(
@@ -1953,6 +1994,7 @@ struct WorkflowMetadataRegistries {
     schedules: Arc<RwLock<BTreeMap<String, RegisteredWorkflowSchedule>>>,
     starters: Arc<RwLock<WorkflowStarters>>,
     sandbox_startable: Arc<RwLock<BTreeSet<String>>>,
+    workflow_names: Arc<RwLock<BTreeSet<String>>>,
 }
 
 fn spawn_workflow_metadata_reconciler(
@@ -2056,6 +2098,7 @@ async fn reconcile_workflow_metadata_once(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *startable = build_sandbox_startable(&discovery, &enablement);
     }
+    replace_workflow_names(&registries.workflow_names, &discovery, &enablement);
     reconcile_schedules(schedule_client, &next_schedules).await?;
     info!(
         webhook_count = discovery.webhooks.len(),
@@ -6548,6 +6591,54 @@ mod tests {
             build_sandbox_startable(&metadata, &WorkflowEnablement::all()).len(),
             2
         );
+    }
+
+    #[test]
+    fn workflow_names_follow_the_enable_allowlist_and_change_on_a_refresh() {
+        let discovery = |names: &[&str]| {
+            let workflows: Vec<Value> = names
+                .iter()
+                .map(|name| json!({"workflow_name": name, "source_path": format!("{name}.py")}))
+                .collect();
+            metadata_from_discovery_payload(
+                serde_json::from_value(json!({ "workflows": workflows })).unwrap(),
+            )
+        };
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+
+        let first = discovery(&["weekly_report", "nightly_report", "memory_note"]);
+        assert_eq!(
+            build_workflow_names(&first, &WorkflowEnablement::all()),
+            names(&["memory_note", "nightly_report", "weekly_report"])
+        );
+        // The allowlist admits only its names. A name that discovery did not
+        // find is not registered.
+        let allowlist = WorkflowEnablement::allowlist("weekly_report, memory_note, yearly_report");
+        let registry = RwLock::new(build_workflow_names(&first, &allowlist));
+        assert_eq!(
+            *registry.read().unwrap(),
+            names(&["memory_note", "weekly_report"])
+        );
+        assert!(build_workflow_names(&first, &WorkflowEnablement::allowlist("")).is_empty());
+
+        // A refresh replaces the set: a removed workflow leaves it and a new
+        // workflow enters it.
+        let second = discovery(&["weekly_report", "monthly_report", "yearly_report"]);
+        replace_workflow_names(&registry, &second, &allowlist);
+        assert_eq!(
+            *registry.read().unwrap(),
+            names(&["yearly_report", "weekly_report"])
+        );
+        // A refresh also applies a changed allowlist.
+        replace_workflow_names(&registry, &second, &WorkflowEnablement::all());
+        assert_eq!(
+            *registry.read().unwrap(),
+            names(&["yearly_report", "monthly_report", "weekly_report"])
+        );
+        replace_workflow_names(&registry, &discovery(&[]), &WorkflowEnablement::all());
+        assert!(registry.read().unwrap().is_empty());
     }
 
     #[test]

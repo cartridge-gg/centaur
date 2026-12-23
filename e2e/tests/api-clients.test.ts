@@ -83,6 +83,11 @@ test('an API client starts only the workflows it names and reads only its own ru
   // No workflow file has these names: a run is queued and read here, and
   // cancelled before a workflow host starts.
   const name = `e2e_client_${randomUUID().slice(0, 8)}`
+  // The Console lists the registered workflows for the API client form, in
+  // sorted order. The Console API also accepts a name that is not in the list.
+  const registered = await apiClients.registeredWorkflows()
+  expect(registered).toEqual([...registered].sort())
+  expect(registered).not.toContain(name)
   const client = await apiClients.create({ scopes: [`workflows:run:${name}`] })
   const token = await apiClients.token(client)
   expect(token.body.scope).toBe(`workflows:run:${name}`)

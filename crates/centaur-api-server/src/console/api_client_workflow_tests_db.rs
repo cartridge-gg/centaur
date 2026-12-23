@@ -6,17 +6,22 @@
 //! with `503`, and a request that the guard refuses ends with `401` or `403`.
 //! The unit tests in `routes.rs` and `api_clients.rs` cover the checks that the
 //! handlers make after the guard. See `tests_db.rs` for the database rules.
+//!
+//! The Console route that lists the registered workflows needs a runtime. Its
+//! checks are in `check_the_registered_workflows_route`, which the test in
+//! `tests_db.rs` that starts a runtime calls.
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
+    response::Response,
 };
 use centaur_console_db::{
     areas::admin::{create_api_client, set_api_client_disabled, update_api_client},
     oid,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -44,9 +49,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Option<Self> {
         let pool = test_pool().await?;
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).expect("operating system randomness");
-        let unique = hex::encode(bytes);
+        let unique = unique();
         let admin: i64 = sqlx::query_scalar(
             "INSERT INTO users (email, admin, status, created_at, updated_at) \
              VALUES ($1, true, 'active', now(), now()) RETURNING id",
@@ -146,6 +149,12 @@ impl Fixture {
             .unwrap()
             .status()
     }
+}
+
+fn unique() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("operating system randomness");
+    hex::encode(bytes)
 }
 
 fn owned(scopes: &[&str]) -> Vec<String> {
@@ -361,4 +370,119 @@ async fn a_removed_workflow_scope_and_a_disabled_client_are_refused_on_the_next_
     assert_eq!(read().await, StatusCode::UNAUTHORIZED);
     let (status, body) = fixture.token_response(&client, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+const WORKFLOW_LIST: &str = "/api/v1/console/api_clients/workflows";
+const CONSOLE_HOST: &str = "console.example.test";
+const CONSOLE_ORIGIN: &str = "https://console.example.test";
+const MEMBER_PASSWORD: &str = "fake-test-password";
+
+/// A request to the Console host, with the session cookie when given.
+fn console_request(
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+) -> axum::http::request::Builder {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, CONSOLE_HOST);
+    match cookie {
+        Some(cookie) => request.header(header::COOKIE, cookie),
+        None => request,
+    }
+}
+
+fn session_cookie(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("_centaur_console_session="))
+        .map(|value| value.split(';').next().unwrap().to_owned())
+}
+
+/// The session cookie of a new active Console user that is not an admin.
+async fn member_cookie(app: &Router, pool: &PgPool) -> String {
+    let email = format!("api-client-workflows-member-{}@example.com", unique());
+    sqlx::query(
+        "INSERT INTO users (email, admin, status, password_digest, created_at, updated_at) \
+         VALUES ($1, false, 'active', $2, now(), now())",
+    )
+    .bind(&email)
+    .bind(bcrypt::hash(MEMBER_PASSWORD, 4).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    let login_page = console_request(Method::GET, "/login", None)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(login_page).await.unwrap();
+    let login_cookie = session_cookie(&response).expect("the login page sets a session cookie");
+    let form = format!(
+        "email={}&password={MEMBER_PASSWORD}",
+        urlencoding::encode(&email)
+    );
+    let sign_in = console_request(Method::POST, "/login", Some(&login_cookie))
+        .header(header::ORIGIN, CONSOLE_ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    let response = app.clone().oneshot(sign_in).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    session_cookie(&response).expect("the member signs in")
+}
+
+/// The Console route that lists the registered workflows for the API client
+/// form. It needs a workflow runtime, so the test in `tests_db.rs` that starts
+/// one calls this function. `app` has the Console routes for API clients, and
+/// its workflow discovery found `weekly_report` and `nightly_report`.
+pub(super) async fn check_the_registered_workflows_route(
+    app: &Router,
+    pool: &PgPool,
+    admin: i64,
+    admin_cookie: &str,
+) {
+    let list = |cookie: Option<String>| async move {
+        let request = console_request(Method::GET, WORKFLOW_LIST, cookie.as_deref())
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+
+    // A Console admin gets the names in sorted order.
+    let response = list(Some(admin_cookie.to_owned())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "data": ["nightly_report", "weekly_report"] })
+    );
+
+    // A caller with no credential is refused.
+    assert_eq!(list(None).await.status(), StatusCode::UNAUTHORIZED);
+
+    // A signed-in Console user that is not an admin is refused.
+    let member = member_cookie(app, pool).await;
+    assert_eq!(list(Some(member)).await.status(), StatusCode::FORBIDDEN);
+
+    // An API client is refused, also a client that can start a workflow.
+    let fixture = Fixture {
+        pool: pool.clone(),
+        app: app.clone(),
+        unique: unique(),
+        admin,
+    };
+    let client = fixture
+        .client(
+            "lists-workflows",
+            &["sessions:read", "workflows:run:nightly_report"],
+        )
+        .await;
+    let token = fixture.token(&client).await;
+    assert_eq!(
+        fixture.status(&token, Method::GET, WORKFLOW_LIST).await,
+        StatusCode::FORBIDDEN
+    );
 }

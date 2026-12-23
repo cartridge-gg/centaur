@@ -8,6 +8,7 @@
 
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     response::Response,
     routing::{delete, get, post},
 };
@@ -214,6 +215,7 @@ pub(super) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     }
     routes
         .console_admin("/api_clients", get(index).post(create))
+        .console_admin("/api_clients/workflows", get(workflows))
         .console_admin("/api_clients/{id}", get(show).patch(update).delete(destroy))
         .console_admin("/api_clients/{id}/rotate_secret", post(rotate_secret))
         .console_admin("/api_clients/{id}/disable", post(disable))
@@ -241,6 +243,22 @@ async fn index(
         },
         data: clients.iter().map(|client| payload(client, None)).collect(),
     }))
+}
+
+/// The names of the registered workflows, in sorted order. The API client
+/// form offers them as the workflows that a client can start. A scope can
+/// still name a workflow that is not in this list.
+async fn workflows(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+) -> Result<Response, ConsoleError> {
+    let workflows = state.workflows().map_err(|_| {
+        ConsoleError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the workflow runtime is not available",
+        )
+    })?;
+    Ok(json_data(workflows.workflow_names()))
 }
 
 async fn show(
@@ -523,6 +541,24 @@ mod tests {
             rejected(json!({ "name": "client", "scopes": ["sessions:read", " "] })),
             None
         );
+    }
+
+    /// The list of registered workflows comes from the workflow runtime. With
+    /// no runtime the route reports that, and does not return an empty list.
+    /// `console/tests_db.rs` tests the route with a runtime.
+    #[tokio::test]
+    async fn the_workflow_list_reports_an_absent_workflow_runtime() {
+        let state = AppState::unready(crate::ApiAuthConfig::testing("jwt-secret"));
+        let admin = ConsoleUser {
+            id: 1,
+            email: "admin@example.com".to_owned(),
+            name: None,
+            admin: true,
+            status: centaur_console_db::ConsoleUserStatus::Active,
+        };
+        let error = workflows(State(state), admin).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.message, "the workflow runtime is not available");
     }
 
     #[test]
