@@ -10,6 +10,8 @@
 //! files embedded in the binary. The built SPA is served from disk by
 //! `static_files`.
 //!
+#[cfg(test)]
+mod api_client_workflow_tests_db;
 pub(crate) mod areas;
 mod assets;
 pub(crate) mod guard;
