@@ -5,8 +5,12 @@
 //! short-lived access token (OAuth 2.0 `client_credentials`), re-reads the
 //! client on every request so disabling it takes effect immediately, and
 //! confines it to the `api:<client id>:` thread-key namespace.
+//!
+//! A scope `workflows:run:<workflow_name>` also lets the client start that
+//! workflow and read the runs that it started.
 
 use std::{
+    collections::BTreeSet,
     convert::Infallible,
     future::{Future, ready},
     sync::{
@@ -34,7 +38,9 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     ApiError,
-    auth::{API_CLIENT_TOKEN_TTL_SECONDS, AuthenticatedCaller, Capability},
+    auth::{
+        API_CLIENT_TOKEN_TTL_SECONDS, AuthenticatedCaller, Capability, api_client_workflow_scope,
+    },
     routes::AppState,
     types::stream_error_sse,
 };
@@ -49,6 +55,9 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
 pub(crate) struct ApiClientContext {
     id: i64,
     client_id: String,
+    /// The workflows this client may start: those that its token names and
+    /// that its live scopes still name.
+    workflows: BTreeSet<String>,
 }
 
 impl ApiClientContext {
@@ -67,6 +76,33 @@ impl ApiClientContext {
 
     pub(crate) fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// Whether this client may start `workflow_name` and read its own runs of
+    /// that workflow.
+    pub(crate) fn may_run_workflow(&self, workflow_name: &str) -> bool {
+        self.workflows.contains(workflow_name.trim())
+    }
+
+    /// Whether this client may start at least one workflow.
+    pub(crate) fn names_a_workflow(&self) -> bool {
+        !self.workflows.is_empty()
+    }
+
+    /// `key` in this client's namespace. All workflow runs share one
+    /// idempotency key space, so a bare key could match, or take, the key of
+    /// another caller's run.
+    pub(crate) fn idempotency_key(&self, key: &str) -> String {
+        format!("{}{key}", self.thread_key_prefix())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing(client_id: &str, workflows: &[&str]) -> Self {
+        Self {
+            id: 1,
+            client_id: client_id.to_owned(),
+            workflows: workflows.iter().map(|name| (*name).to_owned()).collect(),
+        }
     }
 
     pub(crate) async fn principals(
@@ -90,8 +126,17 @@ pub(crate) async fn refresh_api_client(
     pool: &PgPool,
     caller: &mut AuthenticatedCaller,
 ) -> Result<ApiClientContext, ApiError> {
-    let client = find_client(pool, caller.identity())
-        .await?
+    let client = find_client(pool, caller.identity()).await?;
+    admit_api_client(client, caller)
+}
+
+/// Checks `caller` against `client`, the live record of its API client, and
+/// narrows the caller to what the client still has.
+fn admit_api_client(
+    client: Option<ApiClient>,
+    caller: &mut AuthenticatedCaller,
+) -> Result<ApiClientContext, ApiError> {
+    let client = client
         .filter(|client| !client.disabled)
         .ok_or_else(|| ApiError::Unauthorized("API client is disabled or deleted".to_owned()))?;
     let current = secret_fingerprint(&client.secret_digest);
@@ -110,10 +155,28 @@ pub(crate) async fn refresh_api_client(
         .flat_map(|scope| Capability::from_api_client_scope(scope))
         .copied()
         .collect();
-    caller.retain_capabilities(|capability| live.contains(&capability));
+    // A workflow is allowed only while both the token and the live scopes
+    // name it, so removing the scope takes effect on the next request.
+    let workflows: BTreeSet<String> = caller
+        .api_client_token()
+        .into_iter()
+        .flat_map(|token| &token.workflows)
+        .filter(|workflow_name| {
+            client
+                .scopes
+                .iter()
+                .any(|scope| api_client_workflow_scope(scope) == Some(workflow_name.as_str()))
+        })
+        .cloned()
+        .collect();
+    caller.retain_capabilities(|capability| {
+        live.contains(&capability)
+            && (capability != Capability::ApiClientWorkflowRuns || !workflows.is_empty())
+    });
     Ok(ApiClientContext {
         id: client.id,
         client_id: caller.identity().to_owned(),
+        workflows,
     })
 }
 
@@ -522,10 +585,7 @@ mod tests {
 
     #[test]
     fn clients_own_only_their_thread_key_namespace() {
-        let client = ApiClientContext {
-            id: 1,
-            client_id: "acl_abc".to_owned(),
-        };
+        let client = ApiClientContext::testing("acl_abc", &[]);
         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
 
         assert!(owns("api:acl_abc:eval-1"));
@@ -542,10 +602,7 @@ mod tests {
 
     #[test]
     fn clients_release_only_sandboxes_of_their_own_sessions() {
-        let client = ApiClientContext {
-            id: 1,
-            client_id: "acl_abc".to_owned(),
-        };
+        let client = ApiClientContext::testing("acl_abc", &[]);
         let may_release = |key: &str| {
             crate::routes::api_client_may_touch(
                 &client,
@@ -557,6 +614,223 @@ mod tests {
         assert!(may_release("api:acl_abc:eval-1"));
         assert!(!may_release("api:acl_other:eval-1"));
         assert!(!may_release("slack:T1:C1:1.2"));
+    }
+
+    const TEST_SECRET_DIGEST: &str = "test-secret-digest";
+
+    /// The live record of the client `acl_test`.
+    fn client_record(scopes: &[&str]) -> ApiClient {
+        ApiClient {
+            id: 7,
+            name: "client".to_owned(),
+            secret_digest: TEST_SECRET_DIGEST.to_owned(),
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            disabled: false,
+        }
+    }
+
+    /// The caller that a token of `acl_test` with `scopes` authenticates as.
+    fn token_caller(scopes: &[&str]) -> AuthenticatedCaller {
+        let auth = crate::ApiAuthConfig::testing("jwt-secret");
+        let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+        let token = auth
+            .mint_api_client_token(
+                "acl_test",
+                &secret_fingerprint(TEST_SECRET_DIGEST),
+                &scopes,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            )
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        auth.authenticate(&headers).unwrap()
+    }
+
+    #[test]
+    fn a_workflow_scope_admits_only_the_workflow_it_names() {
+        let scopes = ["sessions:read", "workflows:run:nightly_report"];
+        let mut caller = token_caller(&scopes);
+        let client = admit_api_client(Some(client_record(&scopes)), &mut caller).unwrap();
+
+        assert!(caller.has_capability(Capability::WorkflowRunStart));
+        assert!(caller.has_capability(Capability::WorkflowRunRead));
+        assert!(client.names_a_workflow());
+        assert!(client.may_run_workflow("nightly_report"));
+        // api-rs trims the workflow name of a run request.
+        assert!(client.may_run_workflow(" nightly_report "));
+        for other in ["weekly_report", "nightly_report_v2", "nightly", "*", ""] {
+            assert!(!client.may_run_workflow(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_named_by_a_pattern_is_no_wildcard() {
+        let scopes = ["workflows:run:*", "workflows:run:nightly_*"];
+        let mut caller = token_caller(&scopes);
+        let client = admit_api_client(Some(client_record(&scopes)), &mut caller).unwrap();
+        for workflow_name in ["nightly_report", "weekly_report"] {
+            assert!(!client.may_run_workflow(workflow_name), "{workflow_name}");
+        }
+    }
+
+    #[test]
+    fn a_client_with_only_session_scopes_reaches_no_workflow_route() {
+        let scopes = ["sessions:read", "sessions:write"];
+        let mut caller = token_caller(&scopes);
+        let client = admit_api_client(Some(client_record(&scopes)), &mut caller).unwrap();
+
+        assert!(!caller.has_capability(Capability::WorkflowRunStart));
+        assert!(!caller.has_capability(Capability::WorkflowRunRead));
+        assert!(!client.names_a_workflow());
+        assert!(!client.may_run_workflow("nightly_report"));
+        assert!(caller.has_capability(Capability::SessionsWrite));
+    }
+
+    #[test]
+    fn a_removed_workflow_scope_is_refused_on_the_next_request() {
+        let token_scopes = [
+            "workflows:run:nightly_report",
+            "workflows:run:weekly_report",
+        ];
+
+        // The admin removed one of the 2 workflows after the token was issued.
+        let mut caller = token_caller(&token_scopes);
+        let client = admit_api_client(
+            Some(client_record(&["workflows:run:weekly_report"])),
+            &mut caller,
+        )
+        .unwrap();
+        assert!(!client.may_run_workflow("nightly_report"));
+        assert!(client.may_run_workflow("weekly_report"));
+        assert!(caller.has_capability(Capability::WorkflowRunStart));
+
+        // The admin removed each workflow: the guard refuses the 2 routes.
+        for live_scopes in [&["sessions:read"][..], &[][..]] {
+            let mut caller = token_caller(&token_scopes);
+            let client = admit_api_client(Some(client_record(live_scopes)), &mut caller).unwrap();
+            assert!(!caller.has_capability(Capability::WorkflowRunStart));
+            assert!(!caller.has_capability(Capability::WorkflowRunRead));
+            assert!(!client.names_a_workflow());
+            assert!(!client.may_run_workflow("nightly_report"));
+        }
+
+        // The admin changed the workflow to another one: the token names
+        // only the old one, so it starts nothing until the client gets a new
+        // token.
+        let mut caller = token_caller(&["workflows:run:nightly_report"]);
+        let client = admit_api_client(
+            Some(client_record(&["workflows:run:weekly_report"])),
+            &mut caller,
+        )
+        .unwrap();
+        assert!(!caller.has_capability(Capability::WorkflowRunStart));
+        assert!(!caller.has_capability(Capability::WorkflowRunRead));
+        assert!(!client.may_run_workflow("nightly_report"));
+        assert!(!client.may_run_workflow("weekly_report"));
+    }
+
+    #[test]
+    fn a_token_does_not_get_a_workflow_that_it_did_not_ask_for() {
+        // The token asked for a subset of the client's scopes.
+        let mut caller = token_caller(&["workflows:run:nightly_report"]);
+        let client = admit_api_client(
+            Some(client_record(&[
+                "sessions:write",
+                "workflows:run:nightly_report",
+                "workflows:run:weekly_report",
+            ])),
+            &mut caller,
+        )
+        .unwrap();
+        assert!(client.may_run_workflow("nightly_report"));
+        assert!(!client.may_run_workflow("weekly_report"));
+        assert!(!caller.has_capability(Capability::SessionsWrite));
+    }
+
+    #[test]
+    fn a_disabled_deleted_or_rotated_client_is_refused() {
+        let scopes = ["workflows:run:nightly_report"];
+
+        let disabled = ApiClient {
+            disabled: true,
+            ..client_record(&scopes)
+        };
+        let rotated = ApiClient {
+            secret_digest: "another-secret-digest".to_owned(),
+            ..client_record(&scopes)
+        };
+        for record in [Some(disabled), None, Some(rotated)] {
+            let mut caller = token_caller(&scopes);
+            assert!(matches!(
+                admit_api_client(record, &mut caller),
+                Err(ApiError::Unauthorized(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_workflow_scope_opens_only_the_run_start_and_run_read_routes() {
+        let client = ApiClientContext::testing("acl_abc", &["nightly_report"]);
+        let touches = |route: &str, thread_key: Option<&str>| {
+            crate::routes::api_client_may_touch(
+                &client,
+                route,
+                thread_key.map(|key| ThreadKey::parse(key).unwrap()),
+            )
+        };
+
+        assert!(touches("/api/workflows/runs", None));
+        assert!(touches("/api/workflows/runs/{run_id}", None));
+        for route in [
+            "/api/workflows/runs/{run_id}/cancel",
+            "/api/workflows/schedules",
+            "/api/workflows/events",
+            "/api/workflows/actions/invoke",
+            "/api/workflows",
+            "/api/workflows/runs/",
+            "/api/sandboxes/drain",
+            "/api/slack/external-team-ids",
+            "/api/provider-health",
+            "/api/v1/console/workflows/{id}/runs",
+        ] {
+            assert!(!touches(route, None), "{route}");
+        }
+
+        // The session rule does not change: own thread keys only.
+        assert!(touches(
+            "/api/session/{thread_key}",
+            Some("api:acl_abc:eval-1")
+        ));
+        for key in ["api:acl_other:eval-1", "slack:T1:C1:1.2"] {
+            assert!(!touches("/api/session/{thread_key}", Some(key)), "{key}");
+            assert!(
+                !touches("/api/session/{thread_key}/events", Some(key)),
+                "{key}"
+            );
+        }
+        assert!(!touches("/api/session/{thread_key}", None));
+
+        // A client that names no workflow reaches no workflow route.
+        let session_only = ApiClientContext::testing("acl_abc", &[]);
+        for route in ["/api/workflows/runs", "/api/workflows/runs/{run_id}"] {
+            assert!(
+                !crate::routes::api_client_may_touch(&session_only, route, None),
+                "{route}"
+            );
+        }
+    }
+
+    #[test]
+    fn idempotency_keys_stay_in_the_namespace_of_the_client() {
+        let client = ApiClientContext::testing("acl_abc", &["nightly_report"]);
+        assert_eq!(client.idempotency_key("job-1"), "api:acl_abc:job-1");
+        assert_ne!(
+            client.idempotency_key("job-1"),
+            ApiClientContext::testing("acl_other", &["nightly_report"]).idempotency_key("job-1")
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 // disabling it revokes all access.
 import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
-import { apiClients, ironControl, model, releaseSandboxesAfterAll, turnTimeoutMs } from '../lib'
+import { api, apiClients, ironControl, model, releaseSandboxesAfterAll, turnTimeoutMs } from '../lib'
 
 releaseSandboxesAfterAll()
 
@@ -77,4 +77,41 @@ test('an API client token carries only the scopes it asked for', async () => {
     status: 401,
     body: { error: 'invalid_client', error_description: 'client authentication failed' }
   })
+}, 120_000)
+
+test('an API client starts only the workflows it names and reads only its own runs', async () => {
+  // No workflow file has these names: a run is queued and read here, and
+  // cancelled before a workflow host starts.
+  const name = `e2e_client_${randomUUID().slice(0, 8)}`
+  const client = await apiClients.create({ scopes: [`workflows:run:${name}`] })
+  const token = await apiClients.token(client)
+  expect(token.body.scope).toBe(`workflows:run:${name}`)
+  const caller = apiClients.as(token.body.access_token)
+  const runPath = (runId: string) => `/api/workflows/runs/${runId}`
+
+  const started = await caller.ok('POST', '/api/workflows/runs', { workflow_name: name, input: {}, max_attempts: 1 })
+  const foreign = await api.ok('POST', '/api/workflows/runs', { workflow_name: name, input: {}, max_attempts: 1 })
+  try {
+    const own = await caller.ok('GET', runPath(started.run_id))
+    expect(own.run.caller).toEqual({ class: 'api_client', identity: client.clientId })
+
+    const refused = [
+      await caller.request('POST', '/api/workflows/runs', { workflow_name: `${name}_other`, input: {} }),
+      await caller.request('GET', runPath(foreign.run_id)),
+      await caller.request('GET', '/api/workflows/runs'),
+      await caller.request('POST', `${runPath(started.run_id)}/cancel`),
+      await caller.request('GET', '/api/workflows/schedules'),
+      await caller.request('POST', '/api/workflows/events', { event_name: 'e2e.api_client', payload: {} }),
+      await caller.request('POST', `/api/session/${encodeURIComponent(`api:${client.clientId}:${randomUUID()}`)}`, {
+        harness_type: 'codex'
+      })
+    ]
+    expect(refused.map(response => response.status)).toEqual(refused.map(() => 403))
+  } finally {
+    await api.request('POST', `${runPath(started.run_id)}/cancel`)
+    await api.request('POST', `${runPath(foreign.run_id)}/cancel`)
+  }
+
+  await apiClients.disable(client)
+  expect((await caller.request('GET', runPath(started.run_id))).status).toBe(401)
 }, 120_000)

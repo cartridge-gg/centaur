@@ -4,20 +4,38 @@ import { Controller, useForm } from "react-hook-form";
 import { Link } from "react-router";
 import { z } from "zod";
 
-import { FormSection, TextField } from "@/components/form/fields";
+import { FormSection, TextareaField, TextField } from "@/components/form/fields";
 import { applyApiErrors, FormErrorSummary } from "@/components/form/form-errors";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 
-import { API_CLIENT_SCOPES, type ApiClientInput } from "../api";
+import {
+  API_CLIENT_SCOPES,
+  API_CLIENT_WORKFLOW_SCOPE_PREFIX,
+  type ApiClientInput,
+  apiClientScopes,
+  invalidWorkflowNames,
+  parseWorkflowNames,
+  workflowNamesOf,
+} from "../api";
 
 const schema = z.object({
   name: z.string().trim().min(1, "can't be blank"),
   principal: z.string().trim(),
   scopes: z.array(z.string()),
+  workflows: z.string().superRefine((text, ctx) => {
+    const invalid = invalidWorkflowNames(parseWorkflowNames(text));
+    if (invalid.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: `contains invalid workflow names: ${invalid.join(", ")}. Use only letters, digits, "_", "-" and ".".`,
+      });
+    }
+  }),
 });
 
 type Values = z.infer<typeof schema>;
+// The API reports each scope error, also one for a workflow scope, on `scopes`.
 const FIELDS = ["name", "principal", "scopes"] as const;
 
 interface ApiClientFormProps {
@@ -31,7 +49,12 @@ interface ApiClientFormProps {
 export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientFormProps) {
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    defaultValues: { name: defaults.name, principal: "", scopes: defaults.scopes },
+    defaultValues: {
+      name: defaults.name,
+      principal: "",
+      scopes: defaults.scopes.filter((scope) => !scope.startsWith(API_CLIENT_WORKFLOW_SCOPE_PREFIX)),
+      workflows: workflowNamesOf(defaults.scopes).join("\n"),
+    },
   });
 
   // The last submit error, for the summary (the server response only).
@@ -42,7 +65,7 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
     try {
       await onSubmit({
         name: values.name,
-        scopes: values.scopes,
+        scopes: apiClientScopes(values.scopes, parseWorkflowNames(values.workflows)),
         ...(mode === "new" && values.principal ? { principal: values.principal } : {}),
       });
     } catch (caught) {
@@ -108,6 +131,17 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
           <p id="api-client-scopes-hint" className="mt-1 text-xs text-muted-foreground">
             sessions:write creates sessions and starts turns; sessions:read reads session state and events.
           </p>
+        </FormSection>
+
+        <FormSection title="Workflows">
+          <TextareaField
+            control={form.control}
+            name="workflows"
+            label="Workflows that the client can start"
+            placeholder="nightly_report"
+            rows={3}
+            hint="One workflow name on each line. The client can start these workflows and read the runs that it started. It cannot read other runs or use other workflow routes. Leave this empty to allow no workflow."
+          />
         </FormSection>
 
         <div className="flex items-center gap-3">

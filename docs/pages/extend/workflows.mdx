@@ -98,7 +98,8 @@ roles or secrets to the selected principal.
 `WORKFLOW_STARTERS` is optional. Set it to the API caller classes allowed to
 start the workflow through `POST /api/workflows/runs`, such as
 `WORKFLOW_STARTERS = {"console"}`. Valid classes are `console`, `admin`,
-`ingress`, and `principal` (sandboxes and other principal tokens). Other callers
+`ingress`, `principal` (sandboxes and other principal tokens), and `api_client`
+([API clients](/operate/api-clients) that name the workflow). Other callers
 receive `403`, and a malformed value blocks every API caller. Use it when the
 workflow trusts its input, for example when the input selects the principal an
 agent turn runs as. Schedules, webhooks, and child workflows are not affected.
@@ -234,6 +235,18 @@ limit is 50 and the maximum is 1000:
 curl -s "$CENTAUR_API_URL/api/workflows/runs?workflow_name=nightly_report&limit=1000" \
   -H "Authorization: Bearer $CENTAUR_API_TOKEN" | jq
 ```
+
+### Start a workflow from an API client
+
+An [API client](/operate/api-clients) can start a workflow without the admin
+key. An admin names the workflows that the client can start, and each name
+becomes the scope `workflows:run:<workflow_name>` of the client. The client
+then creates a run of a named workflow with `POST /api/workflows/runs`, and
+reads a run that it started with `GET /api/workflows/runs/{run_id}`. It cannot
+start another workflow, read a run of another caller, or use another workflow
+route. A `WORKFLOW_STARTERS` set that leaves out `api_client` still blocks API
+clients. The run sees `{"class": "api_client", "identity": "<client id>"}` in
+`ctx.caller`.
 
 ### Start a workflow from a sandbox
 

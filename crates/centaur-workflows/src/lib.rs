@@ -427,8 +427,10 @@ fn workflow_principal_labels(workflow_name: &str) -> BTreeMap<String, String> {
 /// own sessions.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WorkflowCaller {
-    /// The caller class: `admin`, `ingress`, `console`, or `principal`.
+    /// The caller class: `admin`, `ingress`, `console`, `principal`, or
+    /// `api_client`.
     pub class: String,
+    /// The API client id (`acl_...`) when the class is `api_client`.
     pub identity: String,
     /// The principal OID when the caller is a principal token (a sandbox).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,7 +476,8 @@ pub struct WorkflowRun {
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     /// Who started the run, when api-rs authenticated the request
-    /// (`create_run_as`). A principal may read the runs it started.
+    /// (`create_run_as`). A principal or an API client may read the runs it
+    /// started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<WorkflowCaller>,
 }

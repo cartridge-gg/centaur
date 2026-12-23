@@ -83,6 +83,35 @@ export async function revokeApiKey(queryClient: QueryClient, id: string) {
 
 export const API_CLIENT_SCOPES = ["sessions:read", "sessions:write"] as const;
 
+/** The scope `workflows:run:<workflow_name>` lets a client start that workflow and read the runs that it started. */
+export const API_CLIENT_WORKFLOW_SCOPE_PREFIX = "workflows:run:";
+/** The same rule as the Console API: ASCII letters, digits, `_`, `-` and `.`, at most 128 characters. */
+const WORKFLOW_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+
+/** The workflow names in a text entry: one name on each line, or names with commas or spaces between them. */
+export function parseWorkflowNames(text: string): string[] {
+  return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+}
+
+export function invalidWorkflowNames(names: string[]): string[] {
+  return names.filter((name) => !WORKFLOW_NAME.test(name));
+}
+
+/** The workflow names that the scopes of a client name. */
+export function workflowNamesOf(scopes: string[]): string[] {
+  return scopes
+    .filter((scope) => scope.startsWith(API_CLIENT_WORKFLOW_SCOPE_PREFIX))
+    .map((scope) => scope.slice(API_CLIENT_WORKFLOW_SCOPE_PREFIX.length));
+}
+
+/** The scopes list of a client: its session scopes, then one workflow scope for each workflow name. */
+export function apiClientScopes(sessionScopes: string[], workflowNames: string[]): string[] {
+  return [
+    ...sessionScopes.filter((scope) => !scope.startsWith(API_CLIENT_WORKFLOW_SCOPE_PREFIX)),
+    ...workflowNames.map((name) => `${API_CLIENT_WORKFLOW_SCOPE_PREFIX}${name}`),
+  ];
+}
+
 export interface ApiClientPrincipalLink {
   id: string;
   default: boolean;

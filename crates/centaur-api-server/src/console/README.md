@@ -125,7 +125,7 @@ capability.
 | Sandbox token | the principal (`sub`), acting as the proxy's sandbox | the principal's sandbox flags, `slack.proxy`, the four `sandbox.*`, and `console.delegate` when the live admin link holds |
 | Static admin key (`CENTAUR_APIRS_ADMIN_API_KEY`) | `api-rs-admin` | every api-rs capability (`Capability::API_RS`) |
 | Ingress key | the bot | `sessions.read`/`sessions.write`, `workflows.events`, and for slackbot `workflows.actions`/`slack_external_teams.read`; platform-prefix scoped |
-| API client token | the API client | its live scopes: `sessions.read` and `sessions.write` (+ `sessions.sandbox_release`) |
+| API client token | the API client | its live scopes: `sessions.read` and `sessions.write` (+ `sessions.sandbox_release`); a `workflows:run:<workflow_name>` scope admits `POST /api/workflows/runs` for that workflow and `GET /api/workflows/runs/:id` for the client's own runs |
 | MCP OAuth token | the MCP principal | unchanged; `/mcp` is its own protocol boundary and does not use this route catalog |
 
 Operator (`operator.api`) is deliberately narrower than a Console session: user

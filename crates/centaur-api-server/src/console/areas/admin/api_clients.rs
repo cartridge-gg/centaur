@@ -29,6 +29,7 @@ use time::PrimitiveDateTime;
 use super::common::{self, json_ok, no_store, nullable_field};
 use crate::{
     AppState,
+    auth::api_client_workflow_scope,
     console::guard::GuardedRoutes,
     console::{
         http::{ConsoleError, created_data, json_data, no_content},
@@ -38,6 +39,9 @@ use crate::{
 };
 
 const SCOPES: [&str; 2] = ["sessions:read", "sessions:write"];
+/// The longest workflow name that a `workflows:run:<workflow_name>` scope may
+/// carry.
+const WORKFLOW_NAME_MAX_LENGTH: usize = 128;
 const SECRET_PREFIX: &str = "acs_";
 const SCOPES_EMPTY_MESSAGE: &str = "must include at least one scope";
 
@@ -67,6 +71,20 @@ struct UpdateApiClient {
     #[serde(default)]
     #[garde(dive)]
     scopes: Option<Scopes>,
+}
+
+/// Whether `scope` is a session scope, or names one workflow that the client
+/// may start (`workflows:run:<workflow_name>`). The name holds only ASCII
+/// letters, digits, `_`, `-` and `.`. So a scope stays one token of the
+/// space-separated `scope` claim, and no name can look like a pattern.
+fn scope_supported(scope: &str) -> bool {
+    SCOPES.contains(&scope)
+        || api_client_workflow_scope(scope).is_some_and(|workflow_name| {
+            workflow_name.len() <= WORKFLOW_NAME_MAX_LENGTH
+                && workflow_name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        })
 }
 
 /// The scopes list, which is validated as a
@@ -110,7 +128,7 @@ impl garde::Validate for Scopes {
         // `scopes - SCOPES` keeps the list's order and removes duplicates.
         let mut unsupported: Vec<&str> = Vec::new();
         for scope in &self.0 {
-            if !SCOPES.contains(&scope.as_str()) && !unsupported.contains(&scope.as_str()) {
+            if !scope_supported(scope) && !unsupported.contains(&scope.as_str()) {
                 unsupported.push(scope);
             }
         }
@@ -504,6 +522,57 @@ mod tests {
         assert_eq!(
             rejected(json!({ "name": "client", "scopes": ["sessions:read", " "] })),
             None
+        );
+    }
+
+    #[test]
+    fn a_workflow_scope_names_one_workflow() {
+        let scopes =
+            |scopes: serde_json::Value| rejected(json!({ "name": "client", "scopes": scopes }));
+        for accepted in [
+            json!(["workflows:run:nightly_report"]),
+            json!(["sessions:read", "workflows:run:nightly-report.v2"]),
+            json!(["workflows:run:first", "workflows:run:second"]),
+            json!([format!(
+                "workflows:run:{}",
+                "a".repeat(WORKFLOW_NAME_MAX_LENGTH)
+            )]),
+        ] {
+            assert_eq!(scopes(accepted.clone()), None, "{accepted}");
+        }
+        for refused in [
+            "workflows:run:",
+            "workflows:run",
+            "workflows:run:*",
+            "workflows:run:nightly report",
+            "workflows:run:nightly\treport",
+            "workflows:run:first,second",
+            "workflows:run:first workflows:run:second",
+            " workflows:run:nightly_report",
+            "workflows:run:nightly_report ",
+            "workflows:run:rapport_été",
+            "workflows:read",
+            "workflows:write",
+            "workflows:*",
+            "Workflows:Run:nightly_report",
+        ] {
+            assert_eq!(
+                scopes(json!([refused])),
+                Some(vec!["scopes".to_owned()]),
+                "{refused:?}"
+            );
+        }
+        let too_long = format!("workflows:run:{}", "a".repeat(WORKFLOW_NAME_MAX_LENGTH + 1));
+        assert_eq!(scopes(json!([too_long])), Some(vec!["scopes".to_owned()]));
+        // An edit uses the same rule.
+        let patch = |body: serde_json::Value| common::detail_keys::<UpdateApiClient>(body);
+        assert_eq!(
+            patch(json!({ "scopes": ["workflows:run:nightly_report"] })),
+            None
+        );
+        assert_eq!(
+            patch(json!({ "scopes": ["workflows:run:*"] })),
+            Some(vec!["scopes".to_owned()])
         );
     }
 
