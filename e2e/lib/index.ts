@@ -801,6 +801,12 @@ export const apiClients = {
     })
     return { clientId: client.id, secret: client.secret, principalId: principal.id, principalForeignId: name }
   },
+  /** The names of the registered workflows, as the API client form reads them. */
+  async registeredWorkflows(): Promise<string[]> {
+    const admin = await consoleSession(consoleAdminEmail, consoleAdminPassword)
+    const { data } = await admin.ok('GET', '/api/v1/console/api_clients/workflows')
+    return data
+  },
   /** Rotates the client's secret; returns the client with its new secret. */
   async rotate(client: ApiClient): Promise<ApiClient> {
     const admin = await consoleSession(consoleAdminEmail, consoleAdminPassword)

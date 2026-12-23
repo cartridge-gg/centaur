@@ -82,6 +82,21 @@ pub(crate) enum Capability {
     /// admits a principal without `workflows_read` only for a run that it
     /// started (`authorize_workflow_run_read`).
     WorkflowRunRead,
+    /// Held by an API client whose scopes name at least one workflow
+    /// (`workflows:run:<workflow_name>`). It satisfies `WorkflowRunStart` and
+    /// `WorkflowRunRead`. The handlers then admit only the named workflows
+    /// and only the runs that the client started. No sandbox token grants it.
+    ApiClientWorkflowRuns,
+}
+
+/// The prefix of the API client scope that names one workflow.
+const API_CLIENT_WORKFLOW_SCOPE_PREFIX: &str = "workflows:run:";
+
+/// The workflow that an API client scope names, when it is a workflow scope.
+pub(crate) fn api_client_workflow_scope(scope: &str) -> Option<&str> {
+    scope
+        .strip_prefix(API_CLIENT_WORKFLOW_SCOPE_PREFIX)
+        .filter(|workflow_name| !workflow_name.is_empty())
 }
 
 impl Capability {
@@ -105,6 +120,7 @@ impl Capability {
         match scope {
             "sessions:read" => &[Self::SessionsRead],
             "sessions:write" => &[Self::SessionsWrite, Self::SessionsSandboxRelease],
+            scope if api_client_workflow_scope(scope).is_some() => &[Self::ApiClientWorkflowRuns],
             _ => &[],
         }
     }
@@ -137,6 +153,7 @@ impl Capability {
             Self::AnyCaller => "any_caller",
             Self::WorkflowRunStart => "workflow_run_start",
             Self::WorkflowRunRead => "workflow_run_read",
+            Self::ApiClientWorkflowRuns => "api_client_workflow_runs",
         }
     }
 
@@ -187,6 +204,8 @@ impl Capability {
                 | (Self::ConsolePending, Self::ConsoleRead)
                 | (Self::WorkflowsWrite, Self::WorkflowRunStart)
                 | (Self::WorkflowsRead, Self::WorkflowRunRead)
+                | (Self::ApiClientWorkflowRuns, Self::WorkflowRunStart)
+                | (Self::ApiClientWorkflowRuns, Self::WorkflowRunRead)
         )
     }
 
@@ -225,7 +244,8 @@ impl Capability {
             | Self::SlackBotsRead
             | Self::AnyCaller
             | Self::WorkflowRunStart
-            | Self::WorkflowRunRead => Surface::ApiRs,
+            | Self::WorkflowRunRead
+            | Self::ApiClientWorkflowRuns => Surface::ApiRs,
         }
     }
 }
@@ -289,6 +309,9 @@ pub(crate) struct ApiClientToken {
     pub(crate) secret_fingerprint: String,
     /// Unix seconds.
     pub(crate) expires_at: i64,
+    /// The workflows that the token's scopes name
+    /// (`workflows:run:<workflow_name>`).
+    pub(crate) workflows: BTreeSet<String>,
 }
 
 impl AuthenticatedCaller {
@@ -622,6 +645,12 @@ impl ApiAuthConfig {
             api_client_token: Some(ApiClientToken {
                 secret_fingerprint: claims.secret_fingerprint,
                 expires_at: claims.exp,
+                workflows: claims
+                    .scope
+                    .split_whitespace()
+                    .filter_map(api_client_workflow_scope)
+                    .map(str::to_owned)
+                    .collect(),
             }),
             console_user: None,
             console_session: None,
@@ -835,6 +864,85 @@ mod tests {
             auth.authenticate(&bearer(&expired)),
             Err(ApiError::Unauthorized(_))
         ));
+    }
+
+    #[test]
+    fn workflow_scopes_grant_only_the_run_start_and_run_read_routes() {
+        let auth = ApiAuthConfig::testing("jwt-secret");
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let authenticate = |scopes: &[&str]| {
+            let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+            let token = auth
+                .mint_api_client_token("acl_test", "fp", &scopes, now)
+                .unwrap();
+            auth.authenticate(&bearer(&token)).unwrap()
+        };
+
+        let caller = authenticate(&[
+            "workflows:run:nightly_report",
+            "workflows:run:weekly_report",
+        ]);
+        assert!(caller.has_capability(Capability::WorkflowRunStart));
+        assert!(caller.has_capability(Capability::WorkflowRunRead));
+        assert_eq!(
+            caller.api_client_token().unwrap().workflows,
+            BTreeSet::from(["nightly_report".to_owned(), "weekly_report".to_owned()])
+        );
+        for capability in [
+            Capability::SessionsRead,
+            Capability::SessionsWrite,
+            Capability::SessionsSandboxRelease,
+            Capability::SandboxesDrain,
+            Capability::WorkflowsRead,
+            Capability::WorkflowsWrite,
+            Capability::WorkflowsEvents,
+            Capability::WorkflowsActions,
+            Capability::SlackProxy,
+            Capability::SlackExternalTeamsRead,
+            Capability::SlackExternalTeamsWrite,
+            Capability::ConsoleAdmin,
+            Capability::OperatorApi,
+        ] {
+            assert!(!caller.has_capability(capability), "{capability:?}");
+        }
+
+        // A client with only session scopes reaches no workflow route.
+        let session_only = authenticate(&["sessions:read", "sessions:write"]);
+        assert!(!session_only.has_capability(Capability::WorkflowRunStart));
+        assert!(!session_only.has_capability(Capability::WorkflowRunRead));
+        assert!(
+            session_only
+                .api_client_token()
+                .unwrap()
+                .workflows
+                .is_empty()
+        );
+
+        // A scope that names no workflow grants nothing.
+        for scope in [
+            "workflows:run:",
+            "workflows:run",
+            "workflows:read",
+            "workflows:write",
+            "workflows:*",
+            "Workflows:Run:nightly_report",
+        ] {
+            let caller = authenticate(&[scope]);
+            assert!(
+                !caller.has_capability(Capability::WorkflowRunStart),
+                "{scope}"
+            );
+            assert!(
+                !caller.has_capability(Capability::WorkflowRunRead),
+                "{scope}"
+            );
+        }
+
+        // A sandbox token cannot claim the capability by name.
+        assert_eq!(
+            Capability::from_str(Capability::ApiClientWorkflowRuns.as_str()),
+            None
+        );
     }
 
     #[test]

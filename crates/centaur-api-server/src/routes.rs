@@ -585,13 +585,21 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// API clients reach only session routes, and only for thread keys in their
-/// own `api:<client id>:` namespace.
+/// API clients reach session routes, and only for thread keys in their own
+/// `api:<client id>:` namespace. A client that names a workflow also reaches
+/// the route that starts a run and the route that reads one run. The handlers
+/// admit only the named workflows and the runs that the client started.
 pub(crate) fn api_client_may_touch(
     client: &ApiClientContext,
     route: &str,
     thread_key: Option<ThreadKey>,
 ) -> bool {
+    if matches!(
+        route,
+        "/api/workflows/runs" | "/api/workflows/runs/{run_id}"
+    ) {
+        return client.names_a_workflow();
+    }
     route.starts_with("/api/session/")
         && thread_key.is_some_and(|thread_key| client.owns_thread_key(&thread_key))
 }
@@ -1493,12 +1501,22 @@ async fn invoke_workflow_button(
 async fn create_workflow_run(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
-    Json(request): Json<CreateWorkflowRunRequest>,
+    api_client: Option<Extension<ApiClientContext>>,
+    Json(mut request): Json<CreateWorkflowRunRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workflows = workflow_runtime(&state)?;
-    let run_caller = authorize_workflow_run(&caller, &request.workflow_name, |workflow_name| {
-        workflows.is_sandbox_startable(workflow_name)
-    })?;
+    let run_caller = match &api_client {
+        Some(Extension(client)) => {
+            let run_caller = authorize_api_client_workflow_run(client, &request.workflow_name)?;
+            request.idempotency_key = request
+                .idempotency_key
+                .map(|key| client.idempotency_key(&key));
+            run_caller
+        }
+        None => authorize_workflow_run(&caller, &request.workflow_name, |workflow_name| {
+            workflows.is_sandbox_startable(workflow_name)
+        })?,
+    };
     let starters = workflows.workflow_starters(&request.workflow_name);
     if !caller_may_start_workflow(starters.as_ref(), caller.class()) {
         return Err(ApiError::Forbidden(format!(
@@ -1539,6 +1557,31 @@ fn authorize_workflow_run(
     })
 }
 
+/// An API client may start only a workflow that its scopes name
+/// (`workflows:run:<workflow_name>`). The run records the client as its
+/// caller, so the workflow sees the client id in `ctx.caller` and the client
+/// can read the run later.
+fn authorize_api_client_workflow_run(
+    client: &ApiClientContext,
+    workflow_name: &str,
+) -> Result<WorkflowCaller, ApiError> {
+    if !client.may_run_workflow(workflow_name) {
+        tracing::warn!(
+            api_client_id = client.client_id(),
+            workflow_name,
+            "API client may not start this workflow: no scope of the client names it"
+        );
+        return Err(ApiError::Forbidden(
+            "caller is not authorized for this route".to_owned(),
+        ));
+    }
+    Ok(WorkflowCaller {
+        class: CallerClass::ApiClient.as_str().to_owned(),
+        identity: client.client_id().to_owned(),
+        principal: None,
+    })
+}
+
 async fn list_workflow_runs(
     State(state): State<AppState>,
     Query(query): Query<ListWorkflowRunsQuery>,
@@ -1561,11 +1604,15 @@ async fn list_workflow_schedules(
 async fn get_workflow_run(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
     Path(run_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workflows = workflow_runtime(&state)?;
     let run = workflows.get_run(&run_id).await?;
-    authorize_workflow_run_read(&caller, &run)?;
+    match &api_client {
+        Some(Extension(client)) => authorize_api_client_workflow_run_read(client, &run)?,
+        None => authorize_workflow_run_read(&caller, &run)?,
+    }
     Ok(Json(json!({ "ok": true, "run": run })))
 }
 
@@ -1594,6 +1641,30 @@ fn authorize_workflow_run_read(
         caller_class = caller.class().as_str(),
         workflow_name = run.workflow_name,
         "caller may not read this workflow run: it lacks workflows_read and did not start the run"
+    );
+    Err(ApiError::Forbidden(
+        "caller is not authorized for this route".to_owned(),
+    ))
+}
+
+/// An API client may read only a run that it started, and only while its
+/// scopes still name the workflow of that run. It sees no run of another
+/// caller, also not a run of the same workflow.
+fn authorize_api_client_workflow_run_read(
+    client: &ApiClientContext,
+    run: &centaur_workflows::WorkflowRun,
+) -> Result<(), ApiError> {
+    let started_it = run.caller.as_ref().is_some_and(|run_caller| {
+        run_caller.class == CallerClass::ApiClient.as_str()
+            && run_caller.identity == client.client_id()
+    });
+    if started_it && client.may_run_workflow(&run.workflow_name) {
+        return Ok(());
+    }
+    tracing::warn!(
+        api_client_id = client.client_id(),
+        workflow_name = run.workflow_name,
+        "API client may not read this workflow run: it did not start the run, or no scope of the client names the workflow"
     );
     Err(ApiError::Forbidden(
         "caller is not authorized for this route".to_owned(),
@@ -2581,6 +2652,131 @@ mod workflow_run_access_tests {
         );
         assert!(authorize_workflow_run_read(&reader, &run_started_by(Some("prn_other"))).is_ok());
         assert!(authorize_workflow_run_read(&reader, &run_started_by(None)).is_ok());
+    }
+
+    fn run_of(workflow_name: &str, caller: Option<(&str, &str)>) -> centaur_workflows::WorkflowRun {
+        centaur_workflows::WorkflowRun {
+            workflow_name: workflow_name.to_owned(),
+            caller: caller.map(|(class, identity)| WorkflowCaller {
+                class: class.to_owned(),
+                identity: identity.to_owned(),
+                principal: (class == "principal").then(|| identity.to_owned()),
+            }),
+            ..run_started_by(None)
+        }
+    }
+
+    #[test]
+    fn an_api_client_starts_only_the_workflows_that_its_scopes_name() {
+        let client = ApiClientContext::testing("acl_runner", &["nightly_report"]);
+
+        let run_caller = authorize_api_client_workflow_run(&client, "nightly_report").unwrap();
+        assert_eq!(
+            run_caller,
+            WorkflowCaller {
+                class: "api_client".to_owned(),
+                identity: "acl_runner".to_owned(),
+                principal: None,
+            }
+        );
+        for other in [
+            "weekly_report",
+            "nightly_report_v2",
+            "nightly",
+            "follow_up_record",
+            "*",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    authorize_api_client_workflow_run(&client, other),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "{other:?}"
+            );
+        }
+
+        // A client with only session scopes names no workflow.
+        let session_only = ApiClientContext::testing("acl_runner", &[]);
+        assert!(matches!(
+            authorize_api_client_workflow_run(&session_only, "nightly_report"),
+            Err(ApiError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn an_api_client_reads_only_the_runs_that_it_started() {
+        let client = ApiClientContext::testing("acl_runner", &["nightly_report"]);
+        let own = run_of("nightly_report", Some(("api_client", "acl_runner")));
+        assert!(authorize_api_client_workflow_run_read(&client, &own).is_ok());
+
+        for (reason, run) in [
+            (
+                "another API client started a run of the same workflow",
+                run_of("nightly_report", Some(("api_client", "acl_other"))),
+            ),
+            (
+                "a principal started it",
+                run_of("nightly_report", Some(("principal", "prn_sandbox"))),
+            ),
+            (
+                "a caller of another class has the same identity text",
+                run_of("nightly_report", Some(("principal", "acl_runner"))),
+            ),
+            (
+                "the admin key started it",
+                run_of("nightly_report", Some(("admin", "api-rs-admin"))),
+            ),
+            (
+                "a schedule or a webhook started it",
+                run_of("nightly_report", None),
+            ),
+            (
+                "another client started a run of another workflow",
+                run_of("weekly_report", Some(("api_client", "acl_other"))),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    authorize_api_client_workflow_run_read(&client, &run),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "{reason}"
+            );
+        }
+
+        // The admin removed the workflow from the client after the run
+        // started: the client reads that run no more.
+        for removed in [
+            ApiClientContext::testing("acl_runner", &["weekly_report"]),
+            ApiClientContext::testing("acl_runner", &[]),
+        ] {
+            assert!(matches!(
+                authorize_api_client_workflow_run_read(&removed, &own),
+                Err(ApiError::Forbidden(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn workflow_starters_that_leave_out_api_client_refuse_an_api_client() {
+        for starters in [
+            BTreeSet::from(["console".to_owned()]),
+            BTreeSet::from(["admin".to_owned(), "principal".to_owned()]),
+            BTreeSet::new(),
+        ] {
+            assert!(
+                !caller_may_start_workflow(Some(&starters), CallerClass::ApiClient),
+                "{starters:?}"
+            );
+        }
+        let with_api_client = BTreeSet::from(["api_client".to_owned(), "console".to_owned()]);
+        assert!(caller_may_start_workflow(
+            Some(&with_api_client),
+            CallerClass::ApiClient
+        ));
+        // A workflow with no declaration: the scope of the client is the grant.
+        assert!(caller_may_start_workflow(None, CallerClass::ApiClient));
     }
 
     #[test]
