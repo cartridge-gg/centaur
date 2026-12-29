@@ -13,6 +13,7 @@ use std::{
     collections::BTreeSet,
     convert::Infallible,
     future::{Future, ready},
+    ops::RangeInclusive,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,9 +46,15 @@ use crate::{
     types::stream_error_sse,
 };
 
+/// The length of the part of an API client id after `acl_`. The id generator
+/// (`centaur_console_db::oid`) gives 8 characters for a small row id and 12
+/// for the largest one.
+const API_CLIENT_ID_CODE_LENGTH: RangeInclusive<usize> = 8..=12;
 const API_CLIENT_OID_PREFIX: &str = "acl";
 /// How often an open event stream re-checks the API client reading it.
 const EVENT_STREAM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// What a log line shows in place of a text that is not a client id.
+const MALFORMED_CLIENT_ID: &str = "<malformed>";
 const PRINCIPAL_OID_PREFIX: &str = "prn";
 
 /// The client a request authenticated as, after its live record was checked.
@@ -337,7 +344,7 @@ async fn issue_token(
     })?;
     let Some(client) = client.filter(|client| secret_matches(&client.secret_digest, &secret))
     else {
-        tracing::info!(client_id, "API client authentication failed");
+        log_refused_sign_in(&client_id);
         return Err(OAuthError::invalid_client());
     };
     if client.disabled {
@@ -418,6 +425,37 @@ fn client_credentials(
         return Err(OAuthError::invalid_client());
     }
     Ok((client_id, secret))
+}
+
+/// Whether `text` has the shape of an API client id: `acl_`, then 8 to 12
+/// ASCII letters and digits. That is the prefix, the alphabet and the lengths
+/// of the id generator (`centaur_console_db::oid`). A client with this id does
+/// not have to exist.
+fn has_client_id_shape(text: &str) -> bool {
+    text.strip_prefix(API_CLIENT_OID_PREFIX)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|code| {
+            API_CLIENT_ID_CODE_LENGTH.contains(&code.len())
+                && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+/// Logs a sign-in that the token endpoint refused. `client_id` is the text
+/// that the request sent as the client id, and no lookup proved it. A caller
+/// can send any text there, for example a client secret. So the log line shows
+/// the text only when it has the shape of a client id. For each other text,
+/// the line shows a fixed marker and the length of the text, and no part of
+/// the text.
+fn log_refused_sign_in(client_id: &str) {
+    if has_client_id_shape(client_id) {
+        tracing::info!(client_id, "API client authentication failed");
+    } else {
+        tracing::info!(
+            client_id = MALFORMED_CLIENT_ID,
+            client_id_length = client_id.len(),
+            "API client authentication failed"
+        );
+    }
 }
 
 /// Identifies a client secret in its access tokens without revealing its
@@ -512,6 +550,8 @@ impl IntoResponse for OAuthError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn principal(id: i64, foreign_id: Option<&str>, default: bool) -> ApiClientPrincipal {
@@ -882,6 +922,157 @@ mod tests {
                 .unwrap_err()
                 .error,
             "invalid_client"
+        );
+    }
+
+    /// A client secret as the Console makes one: `acs_`, then 64 hex digits.
+    fn client_secret() -> String {
+        format!("acs_{}", "0123456789abcdef".repeat(4))
+    }
+
+    /// Keeps the fields of each event that this thread logs, as `name=value`
+    /// in the order of the names.
+    #[derive(Clone, Default)]
+    struct EventLog(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for EventLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = BTreeSet::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    fields.insert(format!("{}={value:?}", field.name()));
+                },
+            );
+            let fields: Vec<String> = fields.into_iter().collect();
+            self.0.lock().unwrap().push(fields.join(" "));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The fields of the log line that a refused sign-in with `client_id`
+    /// writes.
+    fn refused_sign_in_log(client_id: &str) -> String {
+        let log = EventLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            // tracing keeps, for each log line, whether a subscriber wants
+            // it. A test on another thread can get to the line first, with no
+            // subscriber, and then tracing keeps "no". So get to the line,
+            // make tracing ask this subscriber, and then log again.
+            log_refused_sign_in(client_id);
+            tracing::callsite::rebuild_interest_cache();
+            log.0.lock().unwrap().clear();
+            log_refused_sign_in(client_id);
+        });
+        let mut events = log.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        events.remove(0)
+    }
+
+    #[test]
+    fn a_client_id_has_the_shape_that_the_id_generator_gives() {
+        for row_id in [1, 2, 61, 62, 3_844, 1_000_000, i64::MAX] {
+            let client_id = oid(API_CLIENT_OID_PREFIX, row_id);
+            assert!(has_client_id_shape(&client_id), "{client_id}");
+        }
+        // The 2 ends of the length range are those of the generator.
+        let code_length = |row_id| oid(API_CLIENT_OID_PREFIX, row_id).len() - "acl_".len();
+        assert_eq!(code_length(1), *API_CLIENT_ID_CODE_LENGTH.start());
+        assert_eq!(code_length(i64::MAX), *API_CLIENT_ID_CODE_LENGTH.end());
+
+        for text in [
+            "",
+            "acl_",
+            "acl_abcd123",
+            "acl_abcd123456789",
+            "aclabcd12345",
+            "acl-abcd1234",
+            "ACL_abcd1234",
+            "prn_abcd1234",
+            "acs_abcd1234",
+            " acl_abcd1234",
+            "acl_abcd1234\n",
+            "acl_abcd_234",
+            "acl_abcd:234",
+            "acl_abcd123é",
+        ] {
+            assert!(!has_client_id_shape(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_sign_in_logs_a_client_id_that_has_the_shape() {
+        let client_id = oid(API_CLIENT_OID_PREFIX, 7);
+        assert_eq!(
+            refused_sign_in_log(&client_id),
+            format!("client_id={client_id:?} message=API client authentication failed")
+        );
+    }
+
+    #[test]
+    fn a_refused_sign_in_logs_no_part_of_a_text_that_is_not_a_client_id() {
+        let secret = client_secret();
+        let client_id = oid(API_CLIENT_OID_PREFIX, 7);
+        for text in [
+            // A secret in the place of the client id.
+            secret.clone(),
+            // A secret and then the client id, as one text.
+            format!("{secret}{client_id}"),
+            // The client id and then a secret, as one text.
+            format!("{client_id}{secret}"),
+            String::new(),
+            // A very long text that starts as a client id starts.
+            format!("acl_{}", "a".repeat(1 << 20)),
+        ] {
+            // The line has these 3 fields and no other field.
+            assert_eq!(
+                refused_sign_in_log(&text),
+                format!(
+                    "client_id=\"<malformed>\" client_id_length={} \
+                     message=API client authentication failed",
+                    text.len()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_with_a_text_that_is_not_a_client_id_gets_invalid_client() {
+        // No database is at this address. The lookup of a text that is not a
+        // client id does not use the database.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .unwrap();
+        let state =
+            AppState::unready(crate::ApiAuthConfig::testing("jwt-secret")).with_console_db(pool);
+        let secret = client_secret();
+        let request = TokenRequest {
+            grant_type: Some("client_credentials".to_owned()),
+            client_id: Some(format!("{secret}{}", oid(API_CLIENT_OID_PREFIX, 7))),
+            client_secret: Some(secret),
+            scope: None,
+        };
+
+        let error = issue_token(&state, &HeaderMap::new(), Ok(axum::Form(request)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.error),
+            (StatusCode::UNAUTHORIZED, "invalid_client")
         );
     }
 
